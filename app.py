@@ -1,0 +1,378 @@
+"""
+Local web dashboard backend (FastAPI) for the daily close-price database.
+
+Endpoints
+---------
+GET    /                       -> the dashboard HTML page
+GET    /api/tickers            -> available tickers + DB meta (date range)
+POST   /api/tickers            -> add a new ticker (validate + backfill history)
+DELETE /api/tickers/{ticker}   -> remove a ticker (and its stored prices)
+GET    /api/prices             -> closes for chosen tickers/date range (wide form)
+GET    /api/summary            -> per-ticker change metrics for a date range
+GET    /api/detail             -> last N trading days for one ticker (detail view)
+GET    /api/ohlcv              -> OHLCV candles for one ticker (daily/weekly/monthly)
+GET    /api/catalysts          -> inflection-point issue/report timeline
+GET    /api/themes             -> daily leading sector/theme summary (open/close)
+GET    /api/theme-inflections  -> price inflections + news on a given date
+POST   /api/refresh            -> incrementally download latest data from yfinance
+
+Run:
+    python app.py            # http://localhost:8000
+or:
+    uvicorn app:app --reload --port 8000
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+import stock_data as sd
+import catalysts as cx
+import themes as th
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+
+app = FastAPI(title="Stock Close Price Dashboard", version="1.2.0")
+
+# Serve static assets (Chart.js is loaded from a CDN in the HTML page).
+STATIC_DIR.mkdir(exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+class NewTicker(BaseModel):
+    """Request body for adding a ticker."""
+    ticker: str = Field(..., min_length=1, max_length=12,
+                        description="Yahoo Finance symbol, e.g. AAPL")
+    name: str | None = Field(None, max_length=120,
+                             description="optional display name")
+
+
+def _parse_tickers(tickers: str | None) -> list[str]:
+    """Parse a comma-separated ticker query param into a validated list."""
+    if not tickers:
+        return sd.registered_tickers()
+    requested = [t.strip().upper() for t in tickers.split(",") if t.strip()]
+    valid = set(sd.registered_tickers())
+    unknown = [t for t in requested if t not in valid]
+    if unknown:
+        raise HTTPException(status_code=400,
+                            detail=f"unknown ticker(s): {', '.join(unknown)}")
+    return requested
+
+
+@app.get("/")
+def index() -> FileResponse:
+    """Serve the single-page dashboard."""
+    index_path = STATIC_DIR / "index.html"
+    if not index_path.exists():
+        raise HTTPException(status_code=500, detail="index.html not found")
+    return FileResponse(str(index_path))
+
+
+@app.get("/api/tickers")
+def api_tickers() -> dict:
+    """Return available tickers (with market) and the stored date range."""
+    tickers = sd.list_tickers()
+    lo, hi = sd.get_date_range()
+    mlo, mhi = sd.get_monthly_date_range()
+    return {
+        "tickers": tickers,
+        "date_min": lo,
+        "date_max": hi,
+        # Most recent trading day in the DB (default End for the dashboard).
+        "latest": hi or datetime.now().strftime("%Y-%m-%d"),
+        # Full-history monthly store range (drives the monthly chart's Start
+        # bound so it is not clamped to the 2019-onward daily minimum).
+        "monthly_date_min": mlo,
+        "monthly_date_max": mhi,
+        "count": len(tickers),
+        "markets": {
+            "US": sum(1 for t in tickers if t["market"] == "US"),
+            "KR": sum(1 for t in tickers if t["market"] == "KR"),
+        },
+        "align_notice": sd.ALIGN_NOTICE,
+    }
+
+
+@app.post("/api/tickers", status_code=201)
+def api_add_ticker(payload: NewTicker) -> dict:
+    """Add a new ticker: validate it, fetch its history, and register it."""
+    try:
+        result = sd.add_ticker(payload.ticker, name=payload.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 - report unexpected failures
+        raise HTTPException(status_code=502,
+                            detail=f"데이터 수집 실패: {exc}") from exc
+
+    lo, hi = sd.get_date_range()
+    return {"result": result, "tickers": sd.list_tickers(),
+            "date_min": lo, "date_max": hi}
+
+
+@app.delete("/api/tickers/{ticker}")
+def api_remove_ticker(ticker: str) -> dict:
+    """Remove a ticker from the DB together with its stored prices."""
+    try:
+        result = sd.remove_ticker(ticker)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"result": result, "tickers": sd.list_tickers()}
+
+
+@app.get("/api/prices")
+def api_prices(
+    tickers: str | None = Query(None, description="comma-separated symbols"),
+    start: str | None = Query(None, description="YYYY-MM-DD (inclusive)"),
+    end: str | None = Query(None, description="YYYY-MM-DD (inclusive)"),
+    align_tz: bool = Query(True, description="US D -> KR D+1 timezone alignment"),
+) -> dict:
+    """Return close prices in wide form: {dates: [...], series: {T: [...]}}.
+
+    When ``align_tz`` is True (default) and the selection mixes US and Korean
+    stocks, each US trading day ``D`` is shifted onto the X point ``D+1`` so it
+    lines up with the following Korean trading day. The response also carries
+    ``local_dates`` (each series' original local dates), ``markets`` and
+    ``names`` so the chart tooltip can show the true trading day and currency.
+    """
+    selected = _parse_tickers(tickers)
+    data = sd.build_aligned_prices(selected, start=start, end=end,
+                                   align_tz=align_tz)
+
+    if not data["dates"]:
+        return {"dates": [], "series": {t: [] for t in selected},
+                "local_dates": {t: [] for t in selected},
+                "markets": data["markets"], "names": data["names"],
+                "aligned": data["aligned"], "notice": data["notice"],
+                "start": start, "end": end}
+
+    dates = data["dates"]
+    series = {}
+    for ticker in selected:
+        series[ticker] = [None if v is None or v != v else round(float(v), 4)
+                          for v in data["series"][ticker]]
+
+    return {
+        "dates": dates,
+        "series": series,
+        "local_dates": data["local_dates"],
+        "markets": data["markets"],
+        "names": data["names"],
+        "aligned": data["aligned"],
+        "notice": data["notice"],
+        "start": dates[0] if dates else start,
+        "end": dates[-1] if dates else end,
+    }
+
+
+@app.get("/api/summary")
+def api_summary(
+    tickers: str | None = Query(None, description="comma-separated symbols"),
+    start: str | None = Query(None, description="YYYY-MM-DD (inclusive)"),
+    end: str | None = Query(None, description="YYYY-MM-DD (inclusive)"),
+    align_tz: bool = Query(True, description="US D -> KR D+1 timezone alignment"),
+) -> dict:
+    """Return per-ticker change metrics (first/last/change/pct) for a range.
+
+    Metrics are computed on the same timezone-aligned series the chart uses, so
+    the summary table matches the plotted lines. Each row also carries its
+    ``market`` (US/KR) and display ``name`` for currency-aware rendering.
+    """
+    selected = _parse_tickers(tickers)
+    markets = {t: sd.ticker_market(t) for t in selected}
+    names = {t: sd.ticker_name(t) for t in selected}
+
+    if align_tz and len({markets[t] for t in selected}) > 1:
+        aligned = sd.build_aligned_prices(selected, start=start, end=end,
+                                          align_tz=True)
+        # Rebuild a wide frame from the aligned series for metric computation.
+        frame = sd.series_to_frame(aligned["series"], aligned["dates"])
+    else:
+        frame = sd.query_prices(selected, start=start, end=end)
+
+    summary = sd.build_summary(frame) if not frame.empty else [
+        {"ticker": t, "first": None, "last": None, "change": None,
+         "pct_change": None, "min": None, "max": None, "points": 0}
+        for t in selected
+    ]
+    for row in summary:
+        row["market"] = markets.get(row["ticker"], "US")
+        row["name"] = names.get(row["ticker"], row["ticker"])
+    return {"summary": summary}
+
+
+@app.get("/api/detail")
+def api_detail(
+    ticker: str = Query(..., description="single symbol, e.g. JPM"),
+    end: str | None = Query(None, description="end date YYYY-MM-DD (inclusive)"),
+    days: int = Query(20, ge=1, le=250, description="number of trading days"),
+) -> dict:
+    """Return the last `days` trading rows for one ticker up to `end`.
+
+    Powers the dashboard's '20-day detail' view: date, close, and
+    day-over-day % change (newest first).
+    """
+    symbol = ticker.strip().upper()
+    if symbol not in set(sd.registered_tickers()):
+        raise HTTPException(status_code=400,
+                            detail=f"unknown ticker: {symbol}")
+    if not end:
+        _, end = sd.get_date_range()
+    return sd.query_daily_detail(symbol, end=end, n_days=days)
+
+
+@app.get("/api/ohlcv")
+def api_ohlcv(
+    ticker: str = Query(..., description="single symbol, e.g. JPM"),
+    start: str | None = Query(None, description="start date YYYY-MM-DD"),
+    end: str | None = Query(None, description="end date YYYY-MM-DD"),
+    interval: str = Query("daily",
+                          description="30m | daily | weekly | monthly"),
+    warmup: int = Query(sd.MA_WARMUP_BARS, ge=0, le=1000,
+                        description="extra bars fetched before `start` so the "
+                                    "MA lines (monthly: MA5/MA20/MA60; else "
+                                    "MA20/MA50/MA200) are not truncated"),
+) -> dict:
+    """Return OHLCV candles for one ticker.
+
+    Powers the Korean-style candlestick chart (single selection). Weekly and
+    monthly bars are resampled server-side from the stored daily OHLCV rows;
+    monthly instead reads the full listing-history store (yfinance
+    ``period="max"``); 30-minute bars are fetched live from yfinance (intraday
+    range limits).
+
+    `warmup` prepends that many historical bars *before* the requested window
+    so the client can compute continuous moving-average lines (monthly:
+    MA5/MA20/MA60, which needs >= 60 warm-up bars; otherwise MA20/MA50/MA200)
+    and then slice the display window. The response carries ``warmup`` (leading
+    buffer-bar count) and ``display_count``.
+    """
+    symbol = ticker.strip().upper()
+    if symbol not in set(sd.registered_tickers()):
+        raise HTTPException(status_code=400,
+                            detail=f"unknown ticker: {symbol}")
+    interval = interval.lower()
+    if interval == "30m":
+        try:
+            return sd.query_intraday(symbol, start=start, end=end,
+                                     interval="30m", warmup=warmup)
+        except Exception as exc:  # noqa: BLE001 - surface a clean error
+            raise HTTPException(status_code=502,
+                                detail=f"30분봉 데이터 수집 실패: {exc}") from exc
+    if interval not in ("daily", "weekly", "monthly"):
+        raise HTTPException(status_code=400,
+                            detail=f"invalid interval: {interval}")
+    return sd.query_ohlcv(symbol, start=start, end=end, interval=interval,
+                          warmup=warmup)
+
+
+@app.get("/api/catalysts")
+def api_catalysts(
+    ticker: str = Query(..., description="single symbol, e.g. JPM"),
+    start: str | None = Query(None, description="start date YYYY-MM-DD"),
+    end: str | None = Query(None, description="end date YYYY-MM-DD"),
+    max_days: int = Query(7, ge=1, le=15,
+                          description="max inflection-point days to report"),
+    refresh: bool = Query(False, description="bypass the 10-minute cache"),
+) -> dict:
+    """Return the inflection-point catalyst timeline for one ticker.
+
+    Detects spike days (>= +/-3% move or >= 1.5x average volume) inside the
+    range, then crawls Google News RSS, Reddit search, and yfinance Wall-Street
+    rating changes around each one. Upstream failures are reported per source
+    instead of failing the request.
+    """
+    symbol = ticker.strip().upper()
+    if symbol not in set(sd.registered_tickers()):
+        raise HTTPException(status_code=400,
+                            detail=f"unknown ticker: {symbol}")
+
+    lo, hi = sd.get_date_range()
+    start = start or lo
+    end = end or hi
+    try:
+        return cx.get_catalysts(symbol, start, end, max_days=max_days,
+                                use_cache=not refresh)
+    except Exception as exc:  # noqa: BLE001 - surface a clean error
+        raise HTTPException(status_code=502,
+                            detail=f"이슈 수집 실패: {exc}") from exc
+
+
+@app.get("/api/themes")
+def api_themes(
+    date: str | None = Query(None, description="YYYY-MM-DD; default = latest"),
+    refresh: bool = Query(False,
+                          description="re-crawl/re-summarise today's sessions"),
+) -> dict:
+    """Return the daily leading-sector/theme summary (open vs close).
+
+    Built from the Telegram channel ``t.me/s/moneythemestock`` and summarised
+    with the free Gemini endpoint (falls back to the channel's own text then
+    Naver Finance themes). Cached per ``(date, session)`` in ``stocks.db``;
+    ``refresh=1`` re-collects only for the current KST trading day. Any past
+    trading day is reachable via the ``?before=`` back walk and cached on first
+    access.
+    """
+    try:
+        return th.build_response(date=date, refresh=refresh)
+    except Exception as exc:  # noqa: BLE001 - surface a clean error
+        raise HTTPException(status_code=502,
+                            detail=f"테마 요약 수집 실패: {exc}") from exc
+
+
+@app.get("/api/theme-inflections")
+def api_theme_inflections(
+    date: str = Query(..., description="single date YYYY-MM-DD"),
+    tickers: str = Query("", description="comma-separated symbols"),
+    refresh: bool = Query(False, description="bypass the 10-minute cache"),
+) -> dict:
+    """Return price inflection points (and news) on ``date`` per ticker.
+
+    Only the given tickers that actually spiked on ``date`` (>= +/-3% move or
+    >= 1.5x average volume) are returned, each with Google News RSS headlines.
+    An empty ``items`` list means "no detected inflection that day".
+    """
+    symbols = [t.strip().upper() for t in tickers.split(",") if t.strip()]
+    if not symbols:
+        return {"date": date, "count": 0, "items": [], "cached": False}
+    valid = set(sd.registered_tickers())
+    symbols = [t for t in symbols if t in valid]
+    if not symbols:
+        return {"date": date, "count": 0, "items": [], "cached": False}
+    try:
+        return cx.get_date_inflections(symbols, date, use_cache=not refresh)
+    except Exception as exc:  # noqa: BLE001 - surface a clean error
+        raise HTTPException(status_code=502,
+                            detail=f"변곡점 수집 실패: {exc}") from exc
+
+
+@app.post("/api/refresh")
+def api_refresh() -> dict:
+    """Incrementally download the latest closes and upsert them into the DB.
+
+    Also refreshes the full-history monthly store (yfinance ``period="max"``)
+    so the monthly chart keeps its complete listing history and MA5/MA20/MA60
+    warm-up buffer.
+    """
+    summary = sd.update_db()
+    try:
+        monthly = sd.backfill_monthly()
+    except Exception as exc:  # noqa: BLE001 - monthly refresh is best-effort
+        monthly = {"error": str(exc)}
+    lo, hi = sd.get_date_range()
+    return {"result": summary, "monthly": monthly,
+            "date_min": lo, "date_max": hi}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    print("Dashboard running at http://localhost:8000")
+    uvicorn.run(app, host="127.0.0.1", port=8000)

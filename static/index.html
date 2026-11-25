@@ -1,0 +1,2045 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Stock Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #F8FAFC;
+    --panel: #FFFFFF;
+    --panel-2: #F1F5F9;
+    --border: #E2E8F0;
+    --text: #0F172A;
+    --muted: #64748B;
+    --up: #EF4444;      /* Korean convention: up = red */
+    --down: #3B82F6;    /* Korean convention: down = blue */
+    --accent: #3B82F6;
+    --upbar: rgba(244,63,94,0.25);
+    --downbar: rgba(59,130,246,0.25);
+    --upbar-hot: #E11D48;
+    --downbar-hot: #2563EB;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+      "Helvetica Neue", Arial, "Apple SD Gothic Neo", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 12px 14px;
+    font-size: 13px;
+  }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    margin-bottom: 12px;
+  }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 11px; color: var(--muted); }
+  input[type="date"], input[type="text"], select, button {
+    background: #fff; border: 1px solid var(--border); color: var(--text);
+    border-radius: 7px; padding: 7px 10px; font-size: 12.5px;
+  }
+  button { cursor: pointer; transition: background .15s; }
+  button:hover { background: var(--panel-2); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { background: #2563EB; }
+  button:disabled { opacity: .55; cursor: default; }
+  .row-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .status { font-size: 11.5px; color: var(--muted); }
+  .err { color: var(--up); }
+
+  /* ── Compact header ──────────────────────────────────────────────────── */
+  .app-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
+  .app-head h1 { font-size: 16px; margin: 0; }
+  .app-head .status { margin-left: auto; }
+
+  /* ── Tier 1: ticker chips (left) + period change table (right) ───────── */
+  .tier1 { display: grid; grid-template-columns: 1fr; gap: 12px; align-items: start; }
+  @media (min-width: 1000px) { .tier1 { grid-template-columns: 42fr 58fr; } }
+  .tier1 > .panel { margin-bottom: 0; }
+  .tickers { display: flex; flex-wrap: wrap; gap: 5px; }
+  .market-tabs { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin-bottom: 8px; }
+  .market-tabs button {
+    border: none; border-radius: 0; padding: 5px 12px; font-size: 12px;
+    background: #fff; color: var(--muted);
+  }
+  .market-tabs button + button { border-left: 1px solid var(--border); }
+  .market-tabs button.on { background: var(--accent); color: #fff; font-weight: 600; }
+  #tickerChips .chip { padding: 3px 9px; font-size: 11.5px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 4px; background: var(--panel-2);
+    border: 1px solid var(--border); border-radius: 999px; padding: 4px 11px;
+    font-size: 12px; cursor: pointer; user-select: none;
+  }
+  .chip input { accent-color: var(--accent); }
+  .chip.on { border-color: var(--accent); background: #DBEAFE; }
+  .chip .rm { margin-left: 2px; color: var(--muted); font-weight: 700; padding: 0 2px; border-radius: 50%; line-height: 1; }
+  .chip .rm:hover { color: var(--up); }
+  .mini-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; align-items: center; }
+  .mini-actions button { font-size: 11.5px; padding: 4px 9px; }
+  .box-scroll { height: 130px; overflow-y: auto; overflow-x: hidden; padding-right: 4px; }
+  .box-scroll::-webkit-scrollbar { width: 8px; }
+  .box-scroll::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 4px; }
+  .box-scroll::-webkit-scrollbar-track { background: transparent; }
+
+  /* ── Tier 2: chart (left) + catalysts (right) ────────────────────────── */
+  .tier2 { display: grid; grid-template-columns: 1fr; gap: 12px; align-items: start; margin-top: 12px; }
+  @media (min-width: 1000px) { .tier2 { grid-template-columns: 64fr 36fr; } }
+  .tier2 > .panel { margin-bottom: 0; }
+  .chart-panel { position: relative; }
+  .chart-tools { position: absolute; top: 10px; right: 12px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; z-index: 5; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+  .seg button { border: none; border-radius: 0; padding: 4px 9px; font-size: 11.5px; background: #fff; }
+  .seg button + button { border-left: 1px solid var(--border); }
+  .seg button.on { background: var(--accent); color: #fff; }
+  .ma-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--muted); }
+  .ma-toggle input { accent-color: var(--accent); }
+  .chart-wrap { position: relative; height: 380px; margin-top: 6px; }
+
+  /* ── Tier 3: settings (bottom) ───────────────────────────────────────── */
+  .tier3 { margin-top: 12px; }
+  .tier3 .divider { border-top: 1px dashed var(--border); margin: 12px 0; }
+  .suggest {
+    position: absolute; left: 0; right: 0; top: 100%; z-index: 20;
+    background: #fff; border: 1px solid var(--border); border-radius: 8px;
+    margin-top: 4px; max-height: 220px; overflow-y: auto;
+    box-shadow: 0 8px 24px rgba(15,23,42,.12);
+  }
+  .suggest .item { padding: 7px 10px; font-size: 12.5px; cursor: pointer; display: flex; justify-content: space-between; gap: 8px; }
+  .suggest .item:hover, .suggest .item.active { background: var(--panel-2); }
+  .suggest .item .tk { color: var(--accent); font-weight: 600; }
+  .suggest .item .nm { color: var(--muted); }
+  .suggest .item.add { color: var(--muted); font-style: italic; }
+
+  /* ── Tables ──────────────────────────────────────────────────────────── */
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: right; padding: 6px 9px; border-bottom: 1px solid var(--border); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; position: sticky; top: 0; background: #fff; }
+  tbody tr:hover { background: var(--panel-2); }
+  td.pos { color: var(--up); }
+  td.neg { color: var(--down); }
+
+  /* ── Detail (20-day) view ────────────────────────────────────────────── */
+  .detail-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
+  .detail-head .back { font-size: 11.5px; padding: 4px 9px; }
+  .detail-title { font-weight: 600; font-size: 13.5px; }
+  .detail-sub { font-size: 11.5px; color: var(--muted); }
+
+  /* ── Catalyst timeline ───────────────────────────────────────────────── */
+  .cat-list { display: flex; flex-direction: column; gap: 10px; }
+  .cat-scroll { height: 380px; overflow-y: auto; padding-right: 4px; margin-top: 4px; }
+  .cat-scroll::-webkit-scrollbar { width: 8px; }
+  .cat-scroll::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 4px; }
+  .cat-card { border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px; background: var(--panel-2); padding: 9px 11px; }
+  .cat-card.down { border-left-color: var(--down); }
+  .cat-card.up { border-left-color: var(--up); }
+  .cat-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .cat-date { font-weight: 700; font-size: 13px; }
+  .cat-metrics { font-size: 11.5px; color: var(--muted); }
+  .cat-metrics .pct.up { color: var(--up); font-weight: 600; }
+  .cat-metrics .pct.down { color: var(--down); font-weight: 600; }
+  .badge { display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); margin-left: 4px; }
+  .badge.hot { color: #B45309; border-color: #FCD34D; background: #FEF3C7; }
+  .cat-section { margin-top: 6px; }
+  .cat-section h4 { margin: 0 0 3px; font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; font-weight: 600; }
+  .cat-section ul { margin: 0; padding-left: 15px; }
+  .cat-section li { font-size: 12px; margin-bottom: 3px; line-height: 1.35; }
+  .cat-section a { color: var(--text); text-decoration: none; }
+  .cat-section a:hover { color: var(--accent); text-decoration: underline; }
+  .cat-section .src { color: var(--muted); font-size: 10.5px; }
+  .cat-empty { color: var(--muted); font-size: 12px; padding: 6px 0; }
+  .pill-note { font-size: 11px; color: var(--muted); }
+  .srcwarn { color: #B45309; font-size: 11px; }
+
+  /* ── Daily leading sector / theme strip ─────────────────────────────── */
+  .theme-strip-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+  .theme-strip-head .ttl { font-weight: 600; font-size: 13.5px; }
+  .theme-strip-head .meta { font-size: 11.5px; color: var(--muted); }
+  .theme-strip-head .right { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .theme-cards { display: flex; gap: 8px; overflow-x: auto; padding: 2px 2px 6px; }
+  .theme-cards::-webkit-scrollbar { height: 8px; }
+  .theme-cards::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 4px; }
+  .theme-card {
+    flex: 0 0 auto; width: 232px; border: 1px solid var(--border);
+    border-left: 3px solid var(--accent); border-radius: 8px;
+    background: var(--panel-2); padding: 8px 10px;
+  }
+  .theme-card .th-name { font-weight: 700; font-size: 12.5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .theme-card .th-lead { font-size: 11.5px; margin-top: 4px; color: var(--text); line-height: 1.3; }
+  .theme-card .th-lead .lbl { color: var(--muted); }
+  .theme-card .th-reason { font-size: 11px; color: var(--muted); margin-top: 4px; line-height: 1.35; }
+  .th-badge { font-size: 9.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+  .th-badge.keep { color: #166534; border-color: #86EFAC; background: #DCFCE7; }
+  .th-badge.new { color: #B45309; border-color: #FCD34D; background: #FEF3C7; }
+  .th-badge.fade { color: #991B1B; border-color: #FCA5A5; background: #FEE2E2; }
+  /* Theme-strip date navigation (◀ date ▶). */
+  .date-nav { display: inline-flex; align-items: center; gap: 4px; }
+  .date-nav button { padding: 3px 8px; font-size: 12px; line-height: 1.1; }
+  .date-nav input[type="date"] { font-size: 12px; padding: 3px 6px; }
+  /* Per-date inflection points + Google-News headlines. */
+  .theme-inflections { margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 8px; }
+  .theme-inflections .ti-head { font-size: 11.5px; color: var(--muted); }
+  .ti-item { display: flex; flex-direction: column; gap: 3px; padding: 7px 0; border-bottom: 1px dashed var(--border); }
+  .ti-item:last-child { border-bottom: none; }
+  .ti-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+  .ti-top .ti-name { font-weight: 600; }
+  .ti-badge { font-size: 9.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+  .ti-badge.up { color: #B91C1C; border-color: #FCA5A5; background: #FEE2E2; }
+  .ti-badge.down { color: #1D4ED8; border-color: #93C5FD; background: #DBEAFE; }
+  .ti-news { list-style: disc; margin: 2px 0 0 16px; font-size: 11px; }
+  .ti-news li { margin: 1px 0; }
+  .ti-news a { color: var(--accent); text-decoration: none; }
+  .ti-news a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+  <div class="app-head">
+    <h1>📈 Stock Dashboard</h1>
+    <span class="status" id="status"></span>
+  </div>
+
+  <!-- ── Tier 1: ticker chips (left) + period change / detail (right) ────── -->
+  <div class="tier1">
+    <div class="panel ticker-list-panel">
+      <div class="market-tabs" id="marketTabs">
+        <button class="on" data-market="US">🇺🇸 미국</button>
+        <button data-market="KR">🇰🇷 한국</button>
+      </div>
+      <div class="box-scroll">
+        <div class="tickers" id="tickerChips"></div>
+      </div>
+      <div class="mini-actions">
+        <button id="allBtn">현재 탭 전체 선택</button>
+        <button id="noneBtn">전체 해제</button>
+        <button id="top10Btn">상위 10개</button>
+        <span class="status" id="tickerCount"></span>
+      </div>
+    </div>
+
+    <div class="panel" id="rightTopPanel">
+      <div id="summaryView">
+        <div class="box-scroll">
+          <table id="summaryTable">
+            <thead>
+              <tr><th>Ticker</th><th>종료일</th><th>변동</th><th>등락률</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="detailView" style="display:none;">
+        <div class="detail-head">
+          <button class="back" id="detailBack">← 뒤로 가기</button>
+          <span class="detail-title" id="detailTitle">–</span>
+          <span class="detail-sub" id="detailSub"></span>
+        </div>
+        <div class="box-scroll">
+          <table id="detailTable">
+            <thead>
+              <tr><th>날짜</th><th>종가</th><th>등락률</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── Tier 2: chart (left) + inflection-point catalysts (right) ───────── -->
+  <div class="tier2">
+    <div class="panel chart-panel">
+      <div class="chart-tools">
+        <div class="seg" id="intervalSeg">
+          <button data-interval="30m">30분봉</button>
+          <button data-interval="daily" class="on">일봉</button>
+          <button data-interval="weekly">주봉</button>
+          <button data-interval="monthly">월봉</button>
+        </div>
+        <label class="ma-toggle">
+          <input type="checkbox" id="maToggle" checked /> 이평선 표시
+        </label>
+      </div>
+      <div class="row-between" style="margin-bottom:4px;">
+        <span class="status" id="chartInfo"></span>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="priceChart"></canvas>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="row-between">
+        <span class="status" id="catTickerLabel">–</span>
+        <button id="catRefreshBtn" style="font-size:11.5px; padding:4px 9px;">🔄 새로고침</button>
+      </div>
+      <div style="margin-top:4px;"><span class="pill-note" id="catStatus"></span></div>
+      <div class="cat-scroll">
+        <div class="cat-list" id="catList">
+          <div class="cat-empty">차트에서 종목을 선택하면 조회 기간 내 변곡점 이슈를 수집합니다.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── Daily leading sector / theme strip ──────────────────────────────── -->
+  <div class="panel" id="themePanel">
+    <div class="theme-strip-head">
+      <span class="ttl">🔥 주도 업종·테마</span>
+      <span class="date-nav">
+        <button id="themePrevBtn" title="이전 거래일" aria-label="이전 거래일">◀</button>
+        <input type="date" id="themeDateInput" title="조회할 거래일 선택" />
+        <button id="themeNextBtn" title="다음 거래일" aria-label="다음 거래일">▶</button>
+      </span>
+      <span class="meta" id="themeStatus"></span>
+      <span class="right">
+        <span class="seg" id="themeTabs">
+          <button data-session="open">🌅 개장 직후 (09:00~10:30)</button>
+          <button data-session="close" class="on">🌆 장마감 (15:30)</button>
+        </span>
+        <button id="themeRefreshBtn" style="font-size:11.5px; padding:4px 9px;">🔄 새로고침</button>
+      </span>
+    </div>
+    <div class="theme-cards" id="themeCards">
+      <div class="cat-empty">불러오는 중…</div>
+    </div>
+    <div class="theme-inflections" id="themeInflections">
+      <div class="ti-head">⚡ 선택 날짜 변곡점 · 뉴스 — 종목을 선택하면 표시됩니다.</div>
+    </div>
+  </div>
+
+  <!-- ── Tier 3: settings (date range + add ticker), moved to the bottom ── -->
+  <div class="panel tier3">
+    <div class="controls">
+      <div class="field">
+        <label for="start">시작일 (Start)</label>
+        <input type="date" id="start" />
+      </div>
+      <div class="field">
+        <label for="end">종료일 (End)</label>
+        <input type="date" id="end" />
+      </div>
+      <div class="field">
+        <label for="metric">차트 값</label>
+        <select id="metric">
+          <option value="price">종가 (Close)</option>
+          <option value="indexed">정규화 지수 (첫날=100)</option>
+        </select>
+      </div>
+      <button class="primary" id="applyBtn">조회</button>
+      <button id="refreshBtn">최신 데이터 갱신</button>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="controls">
+      <div class="field" style="flex:1 1 260px; min-width:220px;">
+        <label for="newTicker">새 종목 추가 (회사명 / 티커 자동완성 검색)</label>
+        <div style="position:relative;">
+          <input type="text" id="newTicker" placeholder="예: AAPL, 애플, TSLA"
+                 autocomplete="off" spellcheck="false" style="width:100%;" />
+          <div id="suggestBox" class="suggest" style="display:none;"></div>
+        </div>
+      </div>
+      <button class="primary" id="addBtn">＋ 추가</button>
+      <span class="status" id="addStatus"></span>
+    </div>
+  </div>
+  <script>
+  // ── App state ──────────────────────────────────────────────────────────────
+  const state = {
+    allTickers: [],
+    selected: new Set(),
+    dates: [],              // wide-form close dates (multi-selection compare)
+    series: {},             // ticker -> close[] (multi-selection compare)
+    localDates: {},         // ticker -> original local date per X point
+    markets: {},            // ticker -> "US" | "KR"
+    names: {},              // ticker -> display name
+    aligned: false,         // whether the current series are timezone-aligned
+    alignNotice: "",
+    summary: [],
+    chart: null,
+    lastRange: { min: null, max: null, latest: null,
+                 monthlyMin: null, monthlyMax: null },
+    rightView: "summary",
+    detailTicker: null,
+    catalystTicker: null,
+    catCache: {},
+    interval: "daily",      // 30m | daily | weekly | monthly
+    showMA: true,
+    bars: null,             // single-selection OHLCV candles (display window)
+    barMA: null,            // interval MA arrays aligned to `bars`
+                            //  (monthly: ma5/ma20/ma60; else ma20/ma50/ma200 + volMa20)
+    activeMarket: "US",     // ticker-list tab: "US" | "KR"
+    themeSession: null,     // "open" | "close" (daily theme strip)
+    themeData: null,        // last /api/themes payload
+    themeLoading: false,
+    themeDate: null,        // selected theme date (YYYY-MM-DD)
+    themeInflections: null, // last /api/theme-inflections payload
+  };
+  // High-contrast palette. Colors are assigned *sequentially by the current
+  // chart selection order* (0, 1, 2, …) — see colorForSelected() — so the
+  // leading entries are picked to stay clearly distinguishable next to each
+  // other: blue, orange, emerald, purple, red, teal, pink, amber, …
+  const PALETTE = [
+    "#3b82f6","#f97316","#10b981","#a855f7","#ef4444","#14b8a6",
+    "#ec4899","#f59e0b","#0ea5e9","#84cc16","#8b5cf6","#eab308",
+    "#06b6d4","#f43f5e","#22c55e","#6366f1","#d946ef","#64748b",
+    "#dc2626","#059669","#7c3aed","#ea580c","#0891b2","#be123c",
+    "#65a30d","#4f46e5",
+  ];
+  // Neutral dot color for tickers that are not currently on the chart.
+  const UNASSIGNED_COLOR = "#CBD5E1";
+  // Candlestick / moving-average colors (Korean convention).
+  const C = {
+    up: "#EF4444", down: "#3B82F6",
+    ma5: "#EC4899", ma20: "#F59E0B", ma50: "#10B981",
+    ma60: "#0EA5E9", ma200: "#8B5CF6",
+    volUp: "rgba(244,63,94,0.25)", volDown: "rgba(59,130,246,0.25)",
+    volUpHot: "#E11D48", volDownHot: "#2563EB",
+  };
+  // Moving-average sets per chart interval. Monthly switches to the shorter
+  // MA5/MA20/MA60 trio (a common convention for monthly charts); 30분봉·일봉·주봉
+  // keep the classic MA20/MA50/MA200 set. `key` indexes state.barMA.
+  const MA_SETS = {
+    default: [
+      { period: 20,  label: "MA20",  key: "ma20",  color: C.ma20 },
+      { period: 50,  label: "MA50",  key: "ma50",  color: C.ma50 },
+      { period: 200, label: "MA200", key: "ma200", color: C.ma200 },
+    ],
+    monthly: [
+      { period: 5,  label: "MA5",  key: "ma5",  color: C.ma5 },
+      { period: 20, label: "MA20", key: "ma20", color: C.ma20 },
+      { period: 60, label: "MA60", key: "ma60", color: C.ma60 },
+    ],
+  };
+  const maSetFor = (interval) =>
+    (interval === "monthly" ? MA_SETS.monthly : MA_SETS.default);
+  // Default comparison on first load: NVIDIA + Apple. `DEFAULT_TICKERS` is
+  // also auto-registered (via POST /api/tickers) when a symbol is missing from
+  // the DB so the very first load already shows the two-line comparison chart.
+  const DEFAULT_TICKERS = ["NVDA", "AAPL"];
+  // Selection persistence uses a *versioned* key so a stale single-ticker
+  // selection saved under an older key name is ignored on first load.
+  const LS_SELECTION_KEY = "stockdash.selection.v2";
+  const LS_LEGACY_SELECTION_KEYS = [
+    "stockdash.selection", "selectedTickers", "selected_tickers", "selected",
+  ];
+  const $ = (id) => document.getElementById(id);
+  const API = {
+    prices: "/api/prices", summary: "/api/summary", ohlcv: "/api/ohlcv",
+    detail: "/api/detail", catalysts: "/api/catalysts",
+    tickers: "/api/tickers", refresh: "/api/refresh",
+    themes: "/api/themes", themeInflections: "/api/theme-inflections",
+  };
+
+  // ── Formatters ─────────────────────────────────────────────────────────────
+  const fmt = (v, d = 2) =>
+    (v === null || v === undefined || Number.isNaN(v))
+      ? "–" : Number(v).toLocaleString("en-US",
+          { minimumFractionDigits: d, maximumFractionDigits: d });
+  const fmtPct = (v) =>
+    (v === null || v === undefined) ? "–"
+      : (v >= 0 ? "+" : "") + Number(v).toFixed(2) + "%";
+  const fmtSigned = (v) =>
+    (v === null || v === undefined) ? "–"
+      : (v >= 0 ? "+" : "") + fmt(v);
+  const fmtVol = (v) => {
+    if (v === null || v === undefined || Number.isNaN(v)) return "–";
+    const n = Number(v);
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+    return String(Math.round(n));
+  };
+  // Currency-aware price formatting: US -> "$1,234.56", KR -> "₩58,400".
+  const marketOf = (ticker) =>
+    (state.markets && state.markets[ticker]) ||
+    (String(ticker).endsWith(".KS") || String(ticker).endsWith(".KQ")
+      ? "KR" : "US");
+  const curSym = (ticker) => (marketOf(ticker) === "KR" ? "₩" : "$");
+  const fmtCur = (v, ticker) => {
+    if (v === null || v === undefined || Number.isNaN(v)) return "–";
+    const n = Number(v);
+    const digits = marketOf(ticker) === "KR" ? 0 : 2;
+    return curSym(ticker) + n.toLocaleString("en-US",
+      { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  };
+  const curLabel = (ticker) => (marketOf(ticker) === "KR" ? "KRW" : "USD");
+  // USD/KRW date-range difference markers: whether the current selection spans
+  // both US and Korean markets (drives the dual-axis "종가" rendering).
+  const mixedMarkets = (tickers) =>
+    new Set(tickers.map((t) => marketOf(t))).size > 1;
+
+  // ── Data loading ───────────────────────────────────────────────────────────
+  // Restore the persisted chart selection. Legacy key versions are purged so a
+  // previously saved single ticker (e.g. JPM) never overrides the default.
+  function loadSavedSelection() {
+    try {
+      LS_LEGACY_SELECTION_KEYS.forEach((k) => {
+        try { localStorage.removeItem(k); } catch (_) { /* ignore */ }
+      });
+      const raw = localStorage.getItem(LS_SELECTION_KEY);
+      if (!raw) return [];
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr.map((t) => String(t).toUpperCase()) : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  // Persist the current chart selection under the versioned key.
+  function saveSelection() {
+    try {
+      localStorage.setItem(LS_SELECTION_KEY, JSON.stringify(selectedList()));
+    } catch (_) { /* storage unavailable (private mode) -> skip */ }
+  }
+
+  // Ensure the default comparison tickers (NVDA + AAPL) exist in the registry.
+  // Missing symbols are backfilled through the normal add-ticker API (free
+  // yfinance source) so the first load can render their comparison chart.
+  async function ensureDefaultTickers() {
+    let registered;
+    try {
+      const res = await fetch(API.tickers);
+      registered = ((await res.json()).tickers || []).map((t) => t.ticker);
+    } catch (_) {
+      return;                       // offline -> fall back to whatever exists
+    }
+    const have = new Set(registered);
+    for (const sym of DEFAULT_TICKERS) {
+      if (have.has(sym)) continue;
+      try {
+        await fetch(API.tickers, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ticker: sym }),
+        });
+      } catch (_) { /* ignore individual failures */ }
+    }
+  }
+
+  async function loadTickers(resetSelection = true) {
+    const res = await fetch(API.tickers);
+    const data = await res.json();
+    state.allTickers = data.tickers;
+    state.alignNotice = data.align_notice || state.alignNotice;
+    // Keep per-ticker market/name maps (used by the currency formatters and
+    // the tooltip's local-date lookup even before /api/prices returns).
+    state.markets = {}; state.names = {};
+    state.allTickers.forEach((t) => {
+      state.markets[t.ticker] = t.market || "US";
+      state.names[t.ticker] = t.name || t.ticker;
+    });
+    state.lastRange = {
+      min: data.date_min, max: data.date_max,
+      latest: data.latest || data.date_max,
+      // Full-history monthly store range (may be null before the monthly
+      // backfill runs) — used so the monthly Start isn't clamped to the
+      // 2019-onward daily minimum.
+      monthlyMin: data.monthly_date_min || null,
+      monthlyMax: data.monthly_date_max || null,
+    };
+
+    const s = $("start"), e = $("end");
+    if (data.date_min) s.min = data.date_min;
+    if (data.latest) { s.max = data.latest; e.max = data.latest; }
+    // Default End = most recent trading day in the DB; Start auto-fits the
+    // current bar interval (30m: ~10 trading days, daily: ~5 months, weekly:
+    // ~2y2m, monthly: ~11~12y — see applyIntervalRange()).
+    if (!e.value) e.value = data.latest || data.date_max || "";
+    applyIntervalRange(true);
+
+    // If the active tab has no tickers (e.g. only US registered), fall back.
+    if (!state.allTickers.some((t) => (t.market || "US") === state.activeMarket)) {
+      state.activeMarket = state.allTickers.length
+        ? (state.allTickers[0].market || "US") : "US";
+    }
+    renderMarketTabs();
+    renderChips();
+    const valid = new Set(state.allTickers.map((t) => t.ticker));
+    [...state.selected].forEach((t) => { if (!valid.has(t)) state.selected.delete(t); });
+    if (resetSelection) {
+      state.selected.clear();
+      // Restore a selection saved under the *versioned* key; on first load (no
+      // saved selection) the default is NVDA + AAPL. Legacy keys are ignored,
+      // so an old single-ticker pick (e.g. JPM) can never hijack the default.
+      const saved = loadSavedSelection().filter((t) => valid.has(t));
+      if (saved.length) {
+        saved.forEach((t) => state.selected.add(t));
+      } else {
+        const present = DEFAULT_TICKERS.filter((d) =>
+          state.allTickers.some((t) => t.ticker === d));
+        if (present.length) {
+          present.forEach((d) => state.selected.add(d));
+        } else {
+          state.allTickers.slice(0, 1).forEach((t) => state.selected.add(t.ticker));
+        }
+      }
+    }
+    syncChipUI();
+    await refreshData();
+  }
+
+  function renderMarketTabs() {
+    const counts = { US: 0, KR: 0 };
+    state.allTickers.forEach((t) => {
+      const m = t.market || "US";
+      if (counts[m] !== undefined) counts[m]++;
+    });
+    document.querySelectorAll("#marketTabs button").forEach((btn) => {
+      const m = btn.dataset.market;
+      const n = counts[m] || 0;
+      const flag = m === "US" ? "🇺🇸 미국" : "🇰🇷 한국";
+      const selN = state.allTickers
+        .filter((t) => (t.market || "US") === m && state.selected.has(t.ticker)).length;
+      btn.textContent = `${flag} ${selN}/${n}`;
+      btn.classList.toggle("on", m === state.activeMarket);
+      btn.disabled = n === 0;
+    });
+  }
+
+  function setActiveMarket(market) {
+    if (!market || market === state.activeMarket) return;
+    state.activeMarket = market;
+    renderMarketTabs();
+    renderChips();
+    syncChipUI();
+    // Selection persists across tabs, so the chart does not need to redraw.
+  }
+
+  function renderChips() {
+    const box = $("tickerChips");
+    box.innerHTML = "";
+    // The dot color is assigned from the ticker's position in the *current
+    // chart selection* and kept in sync by syncChipUI(), not a fixed
+    // per-ticker mapping.
+    state.allTickers
+      .filter((t) => (t.market || "US") === state.activeMarket)
+      .forEach((t) => {
+        const color = colorForSelected(t.ticker);
+        const isKR = (t.market || "US") === "KR";
+        // Korean chips show "삼성전자 005930.KS"; US chips show the symbol.
+        const labelTxt = isKR && t.name && t.name !== t.ticker
+          ? `${t.name} <span style="color:var(--muted);font-size:10.5px;">${t.ticker}</span>`
+          : t.ticker;
+        const label = document.createElement("label");
+        label.className = "chip";
+        label.dataset.ticker = t.ticker;
+        label.title = t.name;
+        label.innerHTML =
+          `<input type="checkbox" value="${t.ticker}" />` +
+          `<span class="dot" style="color:${color}">●</span>` +
+          `<span>${labelTxt}</span>` +
+          `<span class="rm" title="종목 삭제">&times;</span>`;
+        const cb = label.querySelector("input");
+        cb.addEventListener("change", () => {
+          if (cb.checked) state.selected.add(t.ticker);
+          else state.selected.delete(t.ticker);
+          renderMarketTabs();
+          syncChipUI();
+          refreshData();
+        });
+        const rm = label.querySelector(".rm");
+        rm.addEventListener("click", (ev) => {
+          ev.preventDefault(); ev.stopPropagation();
+          removeTicker(t.ticker, t.name);
+        });
+        box.appendChild(label);
+      });
+    if (!box.children.length) {
+      box.innerHTML = `<span class="status">이 시장에 등록된 종목이 없습니다.</span>`;
+    }
+    $("tickerCount").textContent =
+      `${state.activeMarket === "KR" ? "🇰🇷 한국" : "🇺🇸 미국"} ` +
+      `${box.children.length}개 · 전체 선택 ${state.selected.size}개`;
+  }
+
+  function syncChipUI() {
+    const colorMap = selectionColorMap();
+    document.querySelectorAll(".chip").forEach((el) => {
+      const ticker = el.dataset.ticker;
+      const on = state.selected.has(ticker);
+      el.classList.toggle("on", on);
+      const cb = el.querySelector("input");
+      if (cb) cb.checked = on;
+      // Keep the list dot in lockstep with the color assigned on the chart.
+      const dot = el.querySelector(".dot");
+      if (dot) dot.style.color = on ? colorMap[ticker] : UNASSIGNED_COLOR;
+    });
+  }
+
+  function selectedList() {
+    return state.allTickers.map((t) => t.ticker)
+      .filter((t) => state.selected.has(t));
+  }
+
+  // Sequential color assignment: the N-th ticker in the current selection order
+  // (0-based) gets the N-th palette entry, guaranteeing adjacent chart lines
+  // never share a color (until the palette wraps around).
+  function selectionColorMap() {
+    const map = {};
+    selectedList().forEach((t, i) => {
+      map[t] = PALETTE[i % PALETTE.length];
+    });
+    return map;
+  }
+  function colorForSelected(ticker) {
+    const idx = selectedList().indexOf(ticker);
+    return idx < 0 ? UNASSIGNED_COLOR : PALETTE[idx % PALETTE.length];
+  }
+
+  function setStatus(msg, isErr = false) {
+    const el = $("status");
+    el.textContent = msg;
+    el.className = "status" + (isErr ? " err" : "");
+  }
+
+  async function refreshData() {
+    const tickers = selectedList();
+    saveSelection();                 // remember the current selection (v2 key)
+    if (tickers.length === 0) {
+      state.dates = []; state.series = {}; state.summary = [];
+      state.localDates = {}; state.aligned = false;
+      drawChart(); renderSummary();
+      $("chartInfo").textContent = "종목을 선택하세요";
+      hideDetail();
+      setCatStatus("종목을 선택하세요");
+      $("catTickerLabel").textContent = "–";
+      $("catList").innerHTML =
+        `<div class="cat-empty">차트에서 종목을 선택하면 조회 기간 내 ` +
+        `변곡점 이슈를 수집합니다.</div>`;
+      loadInflections();
+      return;
+    }
+    setStatus("불러오는 중…");
+
+    // Single selection → Korean candlestick chart (OHLCV).
+    if (tickers.length === 1) {
+      await refreshSingle(tickers[0]);
+    } else {
+      await refreshMulti(tickers);
+    }
+    loadInflections();
+  }
+
+  async function refreshSingle(ticker) {
+    const params = new URLSearchParams({ ticker, interval: state.interval });
+    if (state.interval === "30m") {
+      params.set("start", $("start").value || "");
+      params.set("end", $("end").value || "");
+    } else {
+      if ($("start").value) params.set("start", $("start").value);
+      if ($("end").value) params.set("end", $("end").value);
+    }
+    try {
+      const res = await fetch(API.ohlcv + "?" + params.toString());
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      // The API returns the display window *plus* a warm-up buffer of older
+      // bars (data.warmup) so the interval's moving averages can be computed
+      // over the full series and then sliced — keeping every line unbroken from
+      // the first visible candle. Monthly uses MA5/MA20/MA60 (>=60 buffer
+      // bars); all other intervals keep MA20/MA50/MA200.
+      const allBars = data.bars || [];
+      const offset = Number(data.warmup) || 0;
+      const closes = allBars.map((b) => b.close);
+      const vols = allBars.map((b) => b.volume);
+      const maSet = maSetFor(state.interval);
+      const barMA = {};
+      maSet.forEach((m) => {
+        barMA[m.key] = sma(closes, m.period).slice(offset);
+      });
+      barMA.volMa20 = sma(vols, 20).slice(offset);
+      state.bars = allBars.slice(offset);
+      state.barMA = barMA;
+      if (data.market) state.markets[ticker] = data.market;
+      if (data.name) state.names[ticker] = data.name;
+      state.dates = [];
+      state.series = {};
+      state.localDates = {};
+      state.aligned = false;
+      state.summary = await fetchSummary([ticker]);
+      drawChart();
+      renderSummary();
+      const disp = state.names[ticker] && state.names[ticker] !== ticker
+        ? `${state.names[ticker]} (${ticker})` : ticker;
+      $("chartInfo").textContent =
+        `${disp} · ${state.bars.length}봉 · ` +
+        `${state.interval === "30m" ? "30분" : state.interval} · ` +
+        `${curLabel(ticker)}`;
+      setStatus(`${state.bars.length}개 봉 · ${disp}`);
+      loadCatalysts(false);
+    } catch (err) {
+      setStatus("오류: " + err.message, true);
+    }
+  }
+
+  async function fetchSummary(tickers) {
+    const params = new URLSearchParams({ tickers: tickers.join(",") });
+    if ($("start").value) params.set("start", $("start").value);
+    if ($("end").value) params.set("end", $("end").value);
+    const res = await fetch(API.summary + "?" + params.toString());
+    const data = await res.json();
+    return data.summary || [];
+  }
+
+  async function refreshMulti(tickers) {
+    const params = new URLSearchParams({ tickers: tickers.join(",") });
+    if ($("start").value) params.set("start", $("start").value);
+    if ($("end").value) params.set("end", $("end").value);
+    try {
+      const [pRes, sRes] = await Promise.all([
+        fetch(API.prices + "?" + params.toString()),
+        fetch(API.summary + "?" + params.toString()),
+      ]);
+      const pData = await pRes.json();
+      const sData = await sRes.json();
+      if (!pRes.ok) throw new Error(pData.detail || `HTTP ${pRes.status}`);
+      state.bars = null;
+      state.barMA = null;
+      state.dates = pData.dates;
+      state.series = pData.series;
+      state.localDates = pData.local_dates || {};
+      if (pData.markets) Object.assign(state.markets, pData.markets);
+      if (pData.names) Object.assign(state.names, pData.names);
+      state.aligned = !!pData.aligned;
+      state.alignNotice = pData.notice || state.alignNotice;
+      state.summary = sData.summary;
+      drawChart();
+      renderSummary();
+      const mix = mixedMarkets(tickers);
+      setStatus(`${pData.dates.length}개 영업일 · ${tickers.length}개 종목` +
+        (state.aligned && mix ? ` · ${state.alignNotice}` : ""));
+      loadCatalysts(false);
+    } catch (err) {
+      setStatus("오류: " + err.message, true);
+    }
+  }
+
+  // ── Chart ──────────────────────────────────────────────────────────────────
+  function sma(values, period) {
+    const out = new Array(values.length).fill(null);
+    let sum = 0, cnt = 0;
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      if (v === null || v === undefined || Number.isNaN(v)) continue;
+      sum += v; cnt++;
+      if (i >= period) {
+        const drop = values[i - period];
+        if (drop !== null && drop !== undefined && !Number.isNaN(drop)) {
+          sum -= drop; cnt--;
+        }
+      }
+      if (i + 1 >= period) out[i] = sum / cnt;
+    }
+    return out;
+  }
+
+  // Compute exactly 5 x-tick values (0%, 25%, 50%, 75%, 100%).
+  function fiveTicks(labels) {
+    const n = labels.length;
+    if (n === 0) return [];
+    if (n <= 5) return labels.slice();
+    return [0, 0.25, 0.5, 0.75, 1].map((f) =>
+      labels[Math.round(f * (n - 1))]);
+  }
+
+  const gridColor = "rgba(15,23,42,0.06)";
+  const tickColor = "#64748B";
+
+  // Resolve the clicked data index from a Chart.js click event. Falls back to
+  // the x-pixel position so a click anywhere on the plot selects a day.
+  function clickedIndex(evt, els, n) {
+    if (els && els.length && els[0].index != null) return els[0].index;
+    const chart = state.chart;
+    if (!chart || !chart.scales || !chart.scales.x) return null;
+    let px = (evt && evt.x != null) ? evt.x : null;
+    if (px == null && evt && evt.native && evt.native.offsetX != null) {
+      px = evt.native.offsetX;
+    }
+    if (px == null) return null;
+    const v = chart.scales.x.getValueForPixel(px);
+    if (v == null || Number.isNaN(v)) return null;
+    const i = Math.round(v);
+    return (i >= 0 && i < n) ? i : null;
+  }
+
+  function drawChart() {
+    const ctx = $("priceChart").getContext("2d");
+    if (state.chart) { state.chart.destroy(); state.chart = null; }
+
+    const single = state.bars && state.bars.length &&
+                   selectedList().length === 1;
+    if (single) return drawCandles(ctx);
+    return drawLines(ctx);
+  }
+
+  function drawCandles(ctx) {
+    const bars = state.bars;
+    const ticker = selectedList()[0];       // single selection context
+    const labels = bars.map((b) => b.date);
+    const closes = bars.map((b) => b.close);
+
+    const vols = bars.map((b) => b.volume);
+    // Moving averages are computed over the warm-up buffer in refreshSingle(),
+    // then sliced to this display window — so every line is unbroken from the
+    // first candle. Monthly shows MA5/MA20/MA60; other intervals show
+    // MA20/MA50/MA200. Fall back to a direct computation if the cached arrays
+    // are unavailable.
+    const maSet = maSetFor(state.interval);
+    const cached = state.barMA || {};
+    const volMa20 = cached.volMa20 || sma(vols, 20);
+    const volColors = bars.map((b, i) => {
+      const up = (b.close ?? 0) >= (b.open ?? b.close ?? 0);
+      const base = up ? C.volUp : C.volDown;
+      const hot = (b.volume != null && volMa20[i] != null &&
+                   b.volume >= 1.5 * volMa20[i]);
+      return hot ? (up ? C.volUpHot : C.volDownHot) : base;
+    });
+
+    // The y-axis span must cover every candle body/wick. Since the old black
+    // "종가" overlay line (which used to feed the price scale) is removed for
+    // readability, derive the range directly from the OHLC bars instead.
+    const lows = [], highs = [];
+    bars.forEach((b) => {
+      const lo = b.low ?? (b.open != null ? Math.min(b.open, b.close) : b.close);
+      const hi = b.high ?? (b.open != null ? Math.max(b.open, b.close) : b.close);
+      if (lo != null) lows.push(lo);
+      if (hi != null) highs.push(hi);
+    });
+    const yMin = lows.length ? Math.min(...lows) : undefined;
+    const yMax = highs.length ? Math.max(...highs) : undefined;
+    const yPad = (yMin != null && yMax != null) ? (yMax - yMin) * 0.04 : 0;
+
+    const datasets = [];
+    if (state.showMA) {
+      // Interval-aware MA datasets — build the labels dynamically (monthly =>
+      // MA5/MA20/MA60) so both the chart legend and the hover tooltip read the
+      // correct periods without any extra wiring.
+      maSet.forEach((m) => {
+        const vals = cached[m.key] || sma(closes, m.period);
+        datasets.push(maDs(m.label, vals, m.color));
+      });
+    }
+    // NOTE: the black "종가" overlay line was removed — only candles plus the
+    // interval-specific MA lines remain (drawn by the `candles` plugin below).
+    datasets.push({
+      type: "bar", label: "거래량", data: vols, backgroundColor: volColors,
+      borderWidth: 0, yAxisID: "y1", order: 2, barPercentage: 0.9,
+      categoryPercentage: 0.95,
+    });
+
+    state.chart = new Chart(ctx, {
+      type: "bar",
+      data: { labels, datasets },
+      plugins: [candlePlugin(bars)],
+      options: {
+        responsive: true, maintainAspectRatio: false, animation: false,
+        interaction: { mode: "index", intersect: false },
+        onClick: (evt, els) => {
+          const i = clickedIndex(evt, els, labels.length);
+          if (i != null) gotoThemeDate(labels[i]);
+        },
+        plugins: {
+          legend: {
+            labels: {
+              color: tickColor, boxWidth: 12, font: { size: 10 },
+              filter: (it) => it.text !== "거래량",
+            },
+          },
+          tooltip: {
+            callbacks: {
+              label: (c) => {
+                if (c.dataset.label === "거래량")
+                  return `거래량: ${fmtVol(c.parsed.y)}`;
+                // MA lines keep their plain numeric form.
+                return `${c.dataset.label}: ${fmt(c.parsed.y)}`;
+              },
+              // OHLC summary (previously supplied by the removed "종가" line).
+              footer: (items) => {
+                if (!items || !items.length) return "";
+                const b = bars[items[0].dataIndex];
+                if (!b) return "";
+                return [
+                  `시가 ${fmtCur(b.open, ticker)} · 고가 ${fmtCur(b.high, ticker)}`,
+                  `저가 ${fmtCur(b.low, ticker)} · 종가 ${fmtCur(b.close, ticker)}`,
+                ];
+              },
+            },
+          },
+        },
+        scales: {
+          x: {
+            ticks: { color: tickColor, font: { size: 10 }, autoSkip: false, maxRotation: 0 },
+            afterBuildTicks: (ax) => {
+              ax.ticks = fiveTicks(labels).map((v) => ({ value: v }));
+            },
+            grid: { display: false },
+          },
+          y: {
+            position: "right",
+            min: yMin != null ? yMin - yPad : undefined,
+            max: yMax != null ? yMax + yPad : undefined,
+            ticks: { color: tickColor, font: { size: 10 } },
+            grid: { color: gridColor },
+          },
+          y1: {
+            position: "left", max: Math.max(...vols, 1) * 4,
+            ticks: { display: false }, grid: { display: false },
+          },
+        },
+      },
+    });
+  }
+
+  // Custom plugin: paint Korean-style candlesticks (up=red, down=blue).
+  function candlePlugin(bars) {
+    return {
+      id: "candles",
+      afterDatasetsDraw(chart) {
+        const xs = chart.scales.x, ys = chart.scales.y;
+        const area = chart.chartArea;
+        const ctx = chart.ctx;
+        const n = bars.length;
+        const slot = xs.getPixelForValue(1) - xs.getPixelForValue(0);
+        const w = Math.max(1, Math.abs(slot) * 0.6);
+        ctx.save();
+        for (let i = 0; i < n; i++) {
+          const b = bars[i];
+          if (b.open == null || b.high == null || b.low == null || b.close == null)
+            continue;
+          const x = xs.getPixelForValue(i);
+          const yHigh = ys.getPixelForValue(b.high);
+          const yLow = ys.getPixelForValue(b.low);
+          const yOpen = ys.getPixelForValue(b.open);
+          const yClose = ys.getPixelForValue(b.close);
+          const up = b.close >= b.open;
+          const color = up ? C.up : C.down;
+          ctx.strokeStyle = color;
+          ctx.fillStyle = color;
+          ctx.lineWidth = 1;
+          // Wick.
+          ctx.beginPath();
+          ctx.moveTo(x, yHigh);
+          ctx.lineTo(x, yLow);
+          ctx.stroke();
+          // Body (doji -> 1px line).
+          const top = Math.min(yOpen, yClose);
+          const h = Math.max(1, Math.abs(yClose - yOpen));
+          ctx.fillRect(x - w / 2, top, w, h);
+        }
+        ctx.restore();
+      },
+    };
+  }
+
+
+  function maDs(label, data, color) {
+    return {
+      type: "line", label, data, borderColor: color, backgroundColor: color,
+      borderWidth: 1.4, pointRadius: 0, pointHoverRadius: 3, tension: 0.1,
+      spanGaps: true, yAxisID: "y", order: 0,
+    };
+  }
+  function drawLines(ctx) {
+    const order = selectedList();
+    const metric = $("metric").value;
+    const mixed = metric === "price" && mixedMarkets(order);
+    // In price mode with mixed markets, US series go to the left Y axis and
+    // KR series to the right Y axis so neither curve is visually crushed.
+    const axisFor = (t) => {
+      if (metric === "indexed" || !mixed) return "y";
+      return marketOf(t) === "KR" ? "yKR" : "yUS";
+    };
+    const datasets = order.map((t, i) => {
+      let vals = (state.series[t] || []).slice();
+      if (metric === "indexed") {
+        const base = vals.find((v) => v !== null && v !== undefined);
+        if (base) vals = vals.map((v) =>
+          (v === null || v === undefined) ? null : (v / base) * 100);
+      }
+      const label = state.names[t] && state.names[t] !== t
+        ? `${state.names[t]} (${t})` : t;
+      // Sequential color by selection order (0, 1, 2, …), not by ticker hash.
+      const color = PALETTE[i % PALETTE.length];
+      return {
+        label, data: vals, borderColor: color,
+        backgroundColor: color, borderWidth: 2, pointRadius: 0,
+        pointHoverRadius: 5, tension: 0.15, spanGaps: true,
+        yAxisID: axisFor(t),
+      };
+    });
+
+    // Tooltip: prefer the series' *local* trading date and its own currency.
+    const localLabel = (t, dataIndex) => {
+      const ld = (state.localDates[t] || [])[dataIndex];
+      return ld ? ` (${curLabel(t) === "KRW" ? "한국" : "미국"} ${ld})` : "";
+    };
+
+    const scales = {
+      x: {
+        ticks: { color: tickColor, font: { size: 10 }, autoSkip: false, maxRotation: 0 },
+        afterBuildTicks: (ax) => {
+          ax.ticks = fiveTicks(state.dates).map((v) => ({ value: v }));
+        },
+        grid: { display: false },
+        title: (state.aligned && mixedMarkets(order))
+          ? { display: true, text: state.alignNotice, color: tickColor, font: { size: 10 } }
+          : { display: false },
+      },
+    };
+    if (metric === "indexed") {
+      scales.y = {
+        ticks: { color: tickColor, font: { size: 10 } },
+        grid: { color: gridColor },
+        title: { display: true, text: "Index (first day = 100)", color: tickColor },
+      };
+    } else if (mixed) {
+      scales.yUS = {
+        position: "left",
+        ticks: { color: tickColor, font: { size: 10 },
+                 callback: (v) => "$" + Number(v).toLocaleString("en-US") },
+        grid: { color: gridColor },
+        title: { display: true, text: "Close (USD, 좌)", color: tickColor },
+      };
+      scales.yKR = {
+        position: "right",
+        ticks: { color: tickColor, font: { size: 10 },
+                 callback: (v) => "₩" + Number(v).toLocaleString("en-US") },
+        grid: { display: false },
+        title: { display: true, text: "Close (KRW, 우)", color: tickColor },
+      };
+    } else {
+      const cur = order.length ? curLabel(order[0]) : "USD";
+      scales.y = {
+        ticks: { color: tickColor, font: { size: 10 } },
+        grid: { color: gridColor },
+        title: { display: true, text: `Close (${cur})`, color: tickColor },
+      };
+    }
+
+    state.chart = new Chart(ctx, {
+      type: "line",
+      data: { labels: state.dates, datasets },
+      options: {
+        responsive: true, maintainAspectRatio: false, animation: false,
+        interaction: { mode: "index", intersect: false },
+        onClick: (evt, els) => {
+          const i = clickedIndex(evt, els, state.dates.length);
+          if (i != null) gotoThemeDate(state.dates[i]);
+        },
+        plugins: {
+          legend: { labels: { color: tickColor, boxWidth: 12, font: { size: 11 } } },
+          tooltip: {
+            callbacks: {
+              label: (c) => {
+                const v = c.parsed.y;
+                const base = state.allTickers.find((x) =>
+                  `${x.name} (${x.ticker})` === c.dataset.label);
+                const t = base ? base.ticker
+                  : (c.dataset.label.match(/\(([^)]+)\)$/)?.[1] || c.dataset.label);
+                const suffix = localLabel(t, c.dataIndex);
+                if (metric === "indexed")
+                  return `${c.dataset.label}: ` +
+                    (v == null ? "–" : v.toFixed(2)) + suffix;
+                return `${c.dataset.label}: ${fmtCur(v, t)}` + suffix;
+              },
+            },
+          },
+        },
+        scales,
+      },
+    });
+
+    let best = null, worst = null;
+    state.summary.forEach((s) => {
+      if (s.pct_change === null) return;
+      if (best === null || s.pct_change > best.pct_change) best = s;
+      if (worst === null || s.pct_change < worst.pct_change) worst = s;
+    });
+    $("chartInfo").textContent = best
+      ? `비교 모드 · 최고 ${best.ticker} ${fmtPct(best.pct_change)} · ` +
+        `최저 ${worst.ticker} ${fmtPct(worst.pct_change)}`
+      : "비교 모드";
+  }
+
+  // ── Summary table ──────────────────────────────────────────────────────────
+  function renderSummary() {
+    const tbody = $("summaryTable").querySelector("tbody");
+    tbody.innerHTML = "";
+    const rows = state.summary.slice().sort((a, b) => {
+      const av = a.pct_change ?? -Infinity, bv = b.pct_change ?? -Infinity;
+      return bv - av;
+    });
+    rows.forEach((s) => {
+      const tr = document.createElement("tr");
+      const cls = s.pct_change === null || s.pct_change === undefined ? ""
+        : (s.pct_change >= 0 ? "pos" : "neg");
+      const mkt = s.market || marketOf(s.ticker);
+      const flag = mkt === "KR" ? "🇰🇷 " : "🇺🇸 ";
+      const disp = (state.names[s.ticker] && state.names[s.ticker] !== s.ticker)
+        ? `${state.names[s.ticker]} <span style="color:var(--muted);font-size:10.5px;">${s.ticker}</span>`
+        : s.ticker;
+      tr.innerHTML =
+        `<td>${flag}${disp}</td>` +
+        `<td>${fmtCur(s.last, s.ticker)}</td>` +
+        `<td class="${cls}">${fmtCur(s.change, s.ticker)}</td>` +
+        `<td class="${cls}">${fmtPct(s.pct_change)}</td>`;
+      tr.style.cursor = "pointer";
+      tr.title = `${s.ticker} 클릭 → 종료일 기준 이전 20영업일 상세`;
+      tr.addEventListener("click", () => showDetail(s.ticker));
+      tbody.appendChild(tr);
+    });
+    if (rows.length === 0) {
+      tbody.innerHTML =
+        `<tr><td colspan="4" style="text-align:center;color:#64748B">데이터 없음</td></tr>`;
+    }
+  }
+
+  function setAddStatus(msg, isErr = false) {
+    const el = $("addStatus");
+    el.textContent = msg;
+    el.className = "status" + (isErr ? " err" : "");
+  }
+
+  // ── Interval → date range auto-fit ─────────────────────────────────────────
+  // Default visible bars per interval (when the user hasn't picked a range):
+  //   30분봉 ≈ 110~130봉 (약 8~10거래일) · 일봉 ≈ 110봉 (약 5개월)
+  //   주봉 ≈ 110봉 (약 2년2개월) · 월봉 ≈ 140봉 (약 11~12년, 데이터 부족 시 최대치)
+  function applyIntervalRange(setStart = true) {
+    const latest = state.lastRange.latest || state.lastRange.max;
+    if (!latest) return;
+    const e = $("end");
+    const end = e.value || latest;
+    if (setStart) {
+      const d = new Date(end + "T00:00:00Z");
+      let startDate = new Date(d);
+      if (state.interval === "30m") {
+        // ~10 trading days -> ~110~130 thirty-minute bars.
+        startDate.setUTCDate(startDate.getUTCDate() - 14);
+      } else if (state.interval === "daily") {
+        // ~110 trading days (~5 months): thicker, clearer candles.
+        startDate.setUTCMonth(startDate.getUTCMonth() - 5);
+      } else if (state.interval === "weekly") {
+        // ~110 weekly bars (~2 years 2 months).
+        startDate.setUTCMonth(startDate.getUTCMonth() - 26);
+      } else {
+        // ~140 monthly bars (~11~12 years); clamped to the DB range below when
+        // the stored history is shorter (show the maximum available).
+        startDate.setUTCMonth(startDate.getUTCMonth() - 140);
+      }
+      let iso = startDate.toISOString().slice(0, 10);
+      // Never request an earlier start than the data actually reaches. Monthly
+      // is backed by the separate full-history store, so its lower bound is the
+      // monthly store's minimum (not the 2019-onward daily minimum); when that
+      // store has not been populated yet, leave the monthly Start unclamped and
+      // let the server clip/clamp to the available data.
+      const s = $("start");
+      if (state.interval === "monthly") {
+        const mMin = state.lastRange.monthlyMin || null;
+        s.min = mMin || "";
+        if (mMin && iso < mMin) iso = mMin;
+      } else {
+        const minIso = state.lastRange.min;
+        if (minIso) s.min = minIso;
+        if (minIso && iso < minIso) iso = minIso;
+      }
+      s.value = iso;
+    }
+  }
+
+  // ── Right-top panel: 20-day detail view ───────────────────────────────────
+  function setRightView(view) {
+    state.rightView = view;
+    $("summaryView").style.display = view === "summary" ? "" : "none";
+    $("detailView").style.display = view === "detail" ? "" : "none";
+  }
+
+  async function showDetail(ticker) {
+    state.detailTicker = ticker;
+    setRightView("detail");
+    const nm = state.names[ticker];
+    const title = nm && nm !== ticker ? `${nm} (${ticker})` : ticker;
+    $("detailTitle").textContent = title;
+    const endDate = $("end").value || state.lastRange.latest || "";
+    $("detailSub").textContent =
+      endDate ? `종료일 ${endDate} 기준 직전 20영업일` : "직전 20영업일";
+    const tbody = $("detailTable").querySelector("tbody");
+    tbody.innerHTML =
+      `<tr><td colspan="3" style="text-align:center;color:#64748B">불러오는 중…</td></tr>`;
+
+    try {
+      const params = new URLSearchParams({ ticker, days: "20" });
+      if (endDate) params.set("end", endDate);
+      const res = await fetch(API.detail + "?" + params.toString());
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      if (data.market) state.markets[ticker] = data.market;
+      if (data.name) state.names[ticker] = data.name;
+
+      tbody.innerHTML = "";
+      if (!data.rows || data.rows.length === 0) {
+        tbody.innerHTML =
+          `<tr><td colspan="3" style="text-align:center;color:#64748B">데이터 없음</td></tr>`;
+        return;
+      }
+      data.rows.forEach((r) => {
+        const tr = document.createElement("tr");
+        const pct = r.pct_change;
+        const cls = (pct === null || pct === undefined) ? ""
+          : (pct >= 0 ? "pos" : "neg");
+        tr.innerHTML =
+          `<td>${r.date}</td>` +
+          `<td>${fmtCur(r.close, ticker)}</td>` +
+          `<td class="${cls}">${fmtPct(pct)}</td>`;
+        tbody.appendChild(tr);
+      });
+      $("detailSub").textContent =
+        `${title} · 종료일 ${endDate || data.end} · ${data.rows.length}영업일 · ` +
+        `${curLabel(ticker)}`;
+    } catch (err) {
+      tbody.innerHTML =
+        `<tr><td colspan="3" style="text-align:center;color:#EF4444">` +
+        `오류: ${err.message}</td></tr>`;
+    }
+  }
+
+  function hideDetail() {
+    state.detailTicker = null;
+    setRightView("summary");
+  }
+
+  // ── Bottom-right panel: inflection-point catalysts ────────────────────────
+  function activeCatalystTicker() {
+    const sel = selectedList();
+    if (sel.length === 1) return sel[0];
+    if (state.catalystTicker && sel.includes(state.catalystTicker)) {
+      return state.catalystTicker;
+    }
+    return sel.length ? sel[0] : null;
+  }
+
+  function setCatStatus(msg, isWarn = false) {
+    const el = $("catStatus");
+    el.textContent = msg;
+    el.style.color = isWarn ? "#B45309" : "#64748B";
+  }
+
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[c]));
+  }
+
+  function renderCatalysts(data) {
+    const box = $("catList");
+    box.innerHTML = "";
+    const catTick = data.ticker || "";
+    const catName = data.name || state.names[catTick];
+    const catMkt = data.market || marketOf(catTick);
+    $("catTickerLabel").textContent = catName && catName !== catTick
+      ? `${catMkt === "KR" ? "🇰🇷" : "🇺🇸"} ${catName} (${catTick}) · ${curLabel(catTick)}`
+      : `${catMkt === "KR" ? "🇰🇷" : "🇺🇸"} ${catTick} · ${curLabel(catTick)}`;
+
+    const src = data.sources || {};
+    const notes = [];
+    if (src.news && !src.news.ok) notes.push("뉴스 수집 실패");
+    if (src.reddit && !src.reddit.ok) notes.push("Reddit 수집 실패");
+    if (src.wallStreet && !src.wallStreet.ok) notes.push("월가 리포트 실패");
+    const naWall = src.wallStreet && src.wallStreet.applicable === false;
+    setCatStatus(
+      (data.cached ? "캐시 · " : "") +
+      `수집 ${(data.generated_at || "").replace("T", " ").slice(0, 16)}` +
+      (naWall ? " · 월가 리포트는 미국 종목 전용" : "") +
+      (notes.length ? ` · ⚠ ${notes.join(", ")}` : ""),
+      notes.length > 0
+    );
+
+    if (!data.timeline || data.timeline.length === 0) {
+      box.innerHTML =
+        `<div class="cat-empty">조회 기간 내 변곡점(±3% 이상 변동 또는 ` +
+        `거래량 150% 이상)이 감지되지 않았습니다.</div>`;
+      return;
+    }
+
+    data.timeline.forEach((card) => {
+      const pct = card.pct_change;
+      const dir = (pct === null || pct === undefined) ? ""
+        : (pct >= 0 ? "up" : "down");
+      const badges = (card.reasons || []).map((r) =>
+        r === "volume"
+          ? `<span class="badge hot">거래량 ${card.volume_ratio != null
+              ? card.volume_ratio.toFixed(2) + "×" : "급증"}</span>`
+          : `<span class="badge hot">±3% 이상</span>`
+      ).join("");
+
+      const el = document.createElement("div");
+      el.className = "cat-card " + dir;
+
+      let html =
+        `<div class="cat-top">` +
+          `<div class="cat-date">${esc(card.date)}${badges}</div>` +
+          `<div class="cat-metrics">` +
+            `<span class="pct ${dir}">${fmtPct(pct)}</span>` +
+            (card.close != null ? ` · 종가 ${fmtCur(card.close, catTick)}` : "") +
+            (card.volume_ratio != null
+              ? ` · 거래량 ${card.volume_ratio.toFixed(2)}×` : "") +
+          `</div>` +
+        `</div>`;
+
+      if (card.headlines && card.headlines.length) {
+        html += `<div class="cat-section"><h4>주요 원인 헤드라인</h4><ul>`;
+        card.headlines.forEach((h) => {
+          const t = esc(h.title);
+          const s2 = h.source
+            ? `<span class="src"> — ${esc(h.source)}</span>` : "";
+          html += `<li>${h.link
+            ? `<a href="${esc(h.link)}" target="_blank" rel="noopener">${t}</a>`
+            : t}${s2}</li>`;
+        });
+        html += `</ul></div>`;
+      }
+
+      if (card.ratings && card.ratings.length) {
+        html += `<div class="cat-section"><h4>월가 리포트 (IB 투자의견 / 목표가)</h4><ul>`;
+        card.ratings.forEach((r) => {
+          const bits = [];
+          if (r.firm) bits.push(`<strong>${esc(r.firm)}</strong>`);
+          if (r.from_grade && r.to_grade && r.from_grade !== r.to_grade) {
+            bits.push(`${esc(r.from_grade)} → ${esc(r.to_grade)}`);
+          } else if (r.to_grade) {
+            bits.push(esc(r.to_grade));
+          }
+          if (r.action) bits.push(`(${esc(r.action)})`);
+          if (r.target != null) {
+            bits.push(`목표가 ${fmtCur(r.target, catTick)}` +
+              (r.prior_target != null ? ` (이전 ${fmtCur(r.prior_target, catTick)})` : ""));
+          }
+          html += `<li>${bits.join(" ")}` +
+            `<span class="src"> — ${esc(r.date)}</span></li>`;
+        });
+        html += `</ul></div>`;
+      }
+
+      if (card.reddit && card.reddit.length) {
+        html += `<div class="cat-section"><h4>Reddit 반응</h4><ul>`;
+        card.reddit.forEach((r) => {
+          const t = esc(r.title);
+          const meta = r.source ? esc(r.source) : "";
+          html += `<li>${r.link
+            ? `<a href="${esc(r.link)}" target="_blank" rel="noopener">${t}</a>`
+            : t}` + (meta ? ` <span class="src">${meta}</span>` : "") +
+            `</li>`;
+        });
+        html += `</ul></div>`;
+      } else if (src.reddit && !src.reddit.ok) {
+        const redditUrl = "https://www.reddit.com/search/?q=" +
+          encodeURIComponent(data.ticker) + "&sort=top";
+        html += `<div class="cat-section"><h4>Reddit 반응</h4>` +
+          `<div class="srcwarn">Reddit 스레드를 찾지 못했습니다. ` +
+          `직접 확인: <a href="${esc(redditUrl)}" target="_blank" rel="noopener">` +
+          `Reddit 검색 열기</a></div></div>`;
+      }
+
+      if (!card.headlines?.length && !card.ratings?.length && !card.reddit?.length) {
+        html += `<div class="cat-empty">이 변곡점에 대한 수집 결과가 없습니다.</div>`;
+      }
+
+      el.innerHTML = html;
+      box.appendChild(el);
+    });
+  }
+
+  async function loadCatalysts(force) {
+    const ticker = activeCatalystTicker();
+    if (!ticker) {
+      $("catTickerLabel").textContent = "–";
+      setCatStatus("종목을 선택하세요");
+      $("catList").innerHTML =
+        `<div class="cat-empty">차트에서 종목을 선택하면 조회 기간 내 ` +
+        `변곡점 이슈를 수집합니다.</div>`;
+      return;
+    }
+    state.catalystTicker = ticker;
+    const tName = state.names[ticker];
+    const tMkt = marketOf(ticker);
+    $("catTickerLabel").textContent = tName && tName !== ticker
+      ? `${tMkt === "KR" ? "🇰🇷" : "🇺🇸"} ${tName} (${ticker})` : ticker;
+
+    const params = new URLSearchParams({ ticker, max_days: "7" });
+    if ($("start").value) params.set("start", $("start").value);
+    if ($("end").value) params.set("end", $("end").value);
+    if (force) params.set("refresh", "true");
+
+    const cacheKey = params.toString();
+    if (!force && state.catCache[cacheKey]) {
+      renderCatalysts(state.catCache[cacheKey]);
+      return;
+    }
+
+    setCatStatus(tMkt === "KR"
+      ? "변곡점 이슈를 수집하는 중… (한국 뉴스 · Reddit)"
+      : "변곡점 이슈를 수집하는 중… (뉴스 · Reddit · 월가 리포트)");
+    $("catList").innerHTML =
+      `<div class="cat-empty">⏳ 수집 중… 잠시만 기다려 주세요.</div>`;
+    try {
+      const res = await fetch(API.catalysts + "?" + cacheKey);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      state.catCache[cacheKey] = data;
+      renderCatalysts(data);
+    } catch (err) {
+      setCatStatus("수집 실패: " + err.message, true);
+      $("catList").innerHTML =
+        `<div class="cat-empty" style="color:#EF4444">오류: ${esc(err.message)}</div>`;
+    }
+  }
+
+  // ── Autocomplete (company name / ticker) + add / remove tickers ───────────
+  let suggestItems = [], suggestIdx = -1;
+  const STATIC_SUGGEST = [
+    { ticker: "AAPL", name: "Apple" }, { ticker: "MSFT", name: "Microsoft" },
+    { ticker: "NVDA", name: "NVIDIA" }, { ticker: "GOOGL", name: "Alphabet" },
+    { ticker: "AMZN", name: "Amazon" }, { ticker: "META", name: "Meta Platforms" },
+    { ticker: "TSLA", name: "Tesla" }, { ticker: "NFLX", name: "Netflix" },
+    { ticker: "AMD", name: "Advanced Micro Devices" }, { ticker: "INTC", name: "Intel" },
+    { ticker: "AVGO", name: "Broadcom" }, { ticker: "CRM", name: "Salesforce" },
+    { ticker: "ORCL", name: "Oracle" }, { ticker: "QCOM", name: "Qualcomm" },
+    { ticker: "MU", name: "Micron Technology" }, { ticker: "PLTR", name: "Palantir" },
+    { ticker: "SOFI", name: "SoFi Technologies" }, { ticker: "UBER", name: "Uber" },
+    { ticker: "DIS", name: "Walt Disney" }, { ticker: "KO", name: "Coca-Cola" },
+    { ticker: "PEP", name: "PepsiCo" }, { ticker: "JNJ", name: "Johnson & Johnson" },
+    { ticker: "V", name: "Visa" }, { ticker: "MA", name: "Mastercard" },
+    { ticker: "BRK-B", name: "Berkshire Hathaway" }, { ticker: "SPY", name: "S&P 500 ETF" },
+    { ticker: "QQQ", name: "Invesco QQQ Trust" }, { ticker: "SMCI", name: "Super Micro" },
+    { ticker: "ARM", name: "Arm Holdings" }, { ticker: "SNOW", name: "Snowflake" },
+    // 주요 한국 종목 (한글명으로도 검색 가능).
+    { ticker: "005930.KS", name: "삼성전자" },
+    { ticker: "000660.KS", name: "SK하이닉스" },
+    { ticker: "373220.KS", name: "LG에너지솔루션" },
+    { ticker: "005380.KS", name: "현대차" },
+    { ticker: "207940.KS", name: "삼성바이오로직스" },
+    { ticker: "000270.KS", name: "기아" },
+    { ticker: "068270.KS", name: "셀트리온" },
+    { ticker: "105560.KS", name: "KB금융" },
+    { ticker: "035420.KS", name: "NAVER" },
+    { ticker: "035720.KS", name: "카카오" },
+    { ticker: "005490.KS", name: "POSCO홀딩스" },
+    { ticker: "034020.KS", name: "두산에너빌리티" },
+    { ticker: "012450.KS", name: "한화에어로스페이스" },
+    { ticker: "247540.KQ", name: "에코프로비엠" },
+    { ticker: "196170.KQ", name: "알테오젠" },
+    { ticker: "006400.KS", name: "삼성SDI" },
+    { ticker: "051910.KS", name: "LG화학" },
+    { ticker: "055550.KS", name: "신한지주" },
+    { ticker: "017670.KS", name: "SK텔레콤" },
+    { ticker: "086790.KS", name: "하나금융지주" },
+  ];
+
+  function suggestCandidates(q) {
+    const query = q.trim().toLowerCase();
+    const pool = STATIC_SUGGEST.concat(
+      state.allTickers.map((t) => ({ ticker: t.ticker, name: t.name })));
+    const seen = new Set();
+    const out = [];
+    for (const s of pool) {
+      const key = s.ticker.toUpperCase();
+      if (seen.has(key)) continue;
+      if (!query ||
+          key.toLowerCase().includes(query) ||
+          (s.name || "").toLowerCase().includes(query)) {
+        seen.add(key);
+        out.push(s);
+      }
+      if (out.length >= 8) break;
+    }
+    return out;
+  }
+
+  function closeSuggest() {
+    $("suggestBox").style.display = "none";
+    suggestIdx = -1;
+  }
+
+  function openSuggest() {
+    const q = $("newTicker").value;
+    suggestItems = suggestCandidates(q);
+    const box = $("suggestBox");
+    if (suggestItems.length === 0) { closeSuggest(); return; }
+    box.innerHTML = suggestItems.map((s, i) =>
+      `<div class="item${i === suggestIdx ? " active" : ""}" data-i="${i}">` +
+      `<span><span class="tk">${esc(s.ticker)}</span> ` +
+      `<span class="nm">${esc(s.name || "")}</span></span>` +
+      `<span class="nm">＋ 추가</span></div>`).join("");
+    box.style.display = "block";
+    box.querySelectorAll(".item").forEach((el) => {
+      el.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        const s = suggestItems[Number(el.dataset.i)];
+        if (s) { $("newTicker").value = s.ticker; closeSuggest(); addTicker(s.ticker); }
+      });
+    });
+  }
+
+  async function addTicker(raw) {
+    const symbol = (raw || "").trim().toUpperCase();
+    if (!symbol) { setAddStatus("종목 심볼을 입력하세요", true); return; }
+
+    const btn = $("addBtn");
+    btn.disabled = true;
+    closeSuggest();
+    setAddStatus(`'${symbol}' 데이터를 내려받는 중…`);
+    try {
+      const res = await fetch(API.tickers, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ticker: symbol }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const r = data.result;
+      setAddStatus(
+        `✓ ${r.ticker} (${r.name}) 추가됨 · ${r.rows}행 (${r.start} ~ ${r.end})`);
+      $("newTicker").value = "";
+      // Switch to the new ticker's market tab so its chip is visible.
+      if (r.market) state.activeMarket = r.market;
+      await loadTickers(false);
+      state.selected.add(r.ticker);
+      renderMarketTabs();
+      syncChipUI();
+      await refreshData();
+    } catch (err) {
+      setAddStatus("추가 실패: " + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function removeTicker(ticker, name) {
+    if (!confirm(`'${ticker}'${name ? " (" + name + ")" : ""} 종목을 삭제할까요?\n` +
+                 `저장된 시세 데이터도 함께 삭제됩니다.`)) {
+      return;
+    }
+    try {
+      const res = await fetch(`/api/tickers/${encodeURIComponent(ticker)}`,
+                              { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const r = data.result;
+      setAddStatus(`✓ ${r.ticker} 삭제됨 (${r.prices_deleted}행 제거)`);
+      state.selected.delete(ticker);
+      await loadTickers(false);
+    } catch (err) {
+      setAddStatus("삭제 실패: " + err.message, true);
+    }
+  }
+
+  // ── Daily leading sector / theme strip ─────────────────────────────────────
+  function kstNow() {
+    const now = new Date();
+    return new Date(now.getTime() + now.getTimezoneOffset() * 60000
+      + 9 * 3600000);
+  }
+
+  // Weekday 09:00~15:30 KST -> default to the "open" tab, otherwise "close".
+  function defaultThemeSession() {
+    const k = kstNow();
+    const day = k.getDay();                  // 0 Sun .. 6 Sat
+    const mins = k.getHours() * 60 + k.getMinutes();
+    const weekday = day >= 1 && day <= 5;
+    return (weekday && mins >= 9 * 60 && mins <= 15 * 60 + 30)
+      ? "open" : "close";
+  }
+
+  function themeBadgeClass(status) {
+    if (status === "유지" || status === "마감 유지") return "keep";
+    if (status === "오후 신규") return "new";
+    if (status === "장초반 반락") return "fade";
+    return "";
+  }
+
+  // ── Theme date navigation (weekday-only trading days) ──────────────────────
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const isoOfUTC = (d) =>
+    `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+  function shiftIso(iso, days) {
+    const d = new Date(iso + "T00:00:00Z");
+    d.setUTCDate(d.getUTCDate() + days);
+    return isoOfUTC(d);
+  }
+  function isTradingDay(iso) {
+    const dow = new Date(iso + "T00:00:00Z").getUTCDay();   // 0 Sun .. 6 Sat
+    return dow >= 1 && dow <= 5;
+  }
+  function prevTradingDay(iso) {
+    let d = shiftIso(iso, -1);
+    while (!isTradingDay(d)) d = shiftIso(d, -1);
+    return d;
+  }
+  function nextTradingDay(iso) {
+    let d = shiftIso(iso, 1);
+    while (!isTradingDay(d)) d = shiftIso(d, 1);
+    return d;
+  }
+  function themeDateBounds() {
+    const min = state.lastRange.min || "2000-01-01";
+    const max = state.lastRange.latest || state.lastRange.max
+      || isoOfUTC(kstNow());
+    return { min, max };
+  }
+  function clampThemeDate(iso) {
+    if (!iso) return iso;
+    const { min, max } = themeDateBounds();
+    if (iso < min) return min;
+    if (iso > max) return max;
+    return iso;
+  }
+  function updateThemeDateUI() {
+    const inp = $("themeDateInput");
+    const { min, max } = themeDateBounds();
+    if (inp) {
+      inp.value = state.themeDate || "";
+      inp.min = min;
+      inp.max = max;
+    }
+    const prev = $("themePrevBtn"), next = $("themeNextBtn");
+    if (prev) prev.disabled = !state.themeDate || state.themeDate <= min;
+    if (next) next.disabled = !state.themeDate || state.themeDate >= max;
+  }
+
+  function setThemeSession(session) {
+    state.themeSession = session;
+    document.querySelectorAll("#themeTabs button").forEach((b) =>
+      b.classList.toggle("on", b.dataset.session === session));
+    if (state.themeData) renderThemes(state.themeData);
+  }
+
+  function setThemeStatus(msg, isWarn = false) {
+    const el = $("themeStatus");
+    el.textContent = msg || "";
+    el.style.color = isWarn ? "#B45309" : "#64748B";
+  }
+
+  function renderThemes(data) {
+    state.themeData = data;
+    if (data.date) {
+      state.themeDate = data.date;
+      updateThemeDateUI();
+    }
+    const box = $("themeCards");
+    const session = state.themeSession || "close";
+    const payload = data[session] || { themes: [] };
+    const themes = payload.themes || [];
+
+    const notes = [];
+    if (data.is_today) notes.push("오늘");
+    if (payload.source === "naver_fallback") {
+      notes.push("무료 LLM 미사용 → 네이버 폴백");
+    } else if (payload.source === "telegram_fallback") {
+      notes.push("텔레그램 원문 요약");
+    } else if (payload.source === "none") {
+      notes.push("기록 없음");
+    }
+    if (payload.cached) notes.push("DB 캐시");
+    if (payload.updated_at) {
+      const stamp = String(payload.updated_at);
+      notes.push("수집 " + (stamp.includes("T")
+        ? stamp.replace("T", " ").slice(5, 16) : stamp));
+    }
+    setThemeStatus(
+      `${session === "open" ? "개장 직후" : "장마감"} ${payload.window || ""}` +
+      (notes.length ? " · " + notes.join(" · ") : ""),
+      payload.source === "naver_fallback"
+    );
+
+    box.innerHTML = "";
+    if (!themes.length) {
+      let msg;
+      if (data.has_records === false) {
+        msg = "해당 날짜의 주도 테마 기록이 없습니다";
+      } else if (session === "close") {
+        msg = "장마감(15:20~17:30) 요약이 아직 없습니다. 장 마감 후 [새로고침]을 눌러보세요.";
+      } else {
+        msg = "개장 직후(09:00~10:30) 요약이 아직 없습니다.";
+      }
+      box.innerHTML = `<div class="cat-empty">${msg}</div>`;
+      return;
+    }
+
+    themes.forEach((t) => {
+      const badge = t.status
+        ? `<span class="th-badge ${themeBadgeClass(t.status)}">${
+            esc(t.status)}</span>`
+        : "";
+      const leaders = (t.leaders || []).filter(Boolean);
+      const leadTxt = `<span class="lbl">대장주</span> ` +
+        (leaders.length ? leaders.map(esc).join(", ") : "–");
+      const el = document.createElement("div");
+      el.className = "theme-card";
+      el.innerHTML =
+        `<div class="th-name">${esc(t.theme)}${badge}</div>` +
+        `<div class="th-lead">${leadTxt}</div>` +
+        (t.reason ? `<div class="th-reason">${esc(t.reason)}</div>` : "");
+      box.appendChild(el);
+    });
+  }
+
+  // ── Per-date inflections for the currently selected tickers ────────────────
+  function renderInflections(data) {
+    const box = $("themeInflections");
+    const date = (data && data.date) || state.themeDate || "";
+    const items = (data && data.items) || [];
+    const head = `<div class="ti-head">⚡ ${esc(date)} 선택 종목 변곡점 · 뉴스` +
+      (data && data.cached ? " · 캐시" : "") + "</div>";
+    if (!items.length) {
+      box.innerHTML = head +
+        `<div class="cat-empty">해당 날짜에 감지된 주요 변곡점이 없습니다</div>`;
+      return;
+    }
+    let html = head;
+    items.forEach((it) => {
+      const pct = it.pct_change;
+      const dir = (pct === null || pct === undefined) ? ""
+        : (pct >= 0 ? "up" : "down");
+      const badges = [];
+      if (pct !== null && pct !== undefined) {
+        badges.push(`<span class="ti-badge ${dir}">${fmtPct(pct)}</span>`);
+      }
+      if (it.volume_ratio != null) {
+        badges.push(`<span class="ti-badge">거래량 ${
+          it.volume_ratio.toFixed(2)}×</span>`);
+      }
+      (it.reasons || []).forEach((r) => badges.push(
+        `<span class="ti-badge">${
+          r === "pct" ? "급등락" : "거래량 급증"}</span>`));
+      const nm = (it.name && it.name !== it.ticker)
+        ? `${esc(it.name)} <span style="color:var(--muted);font-size:10.5px;">${
+            esc(it.ticker)}</span>`
+        : esc(it.ticker);
+      let news = "";
+      if ((it.headlines || []).length) {
+        news = "<ul class=\"ti-news\">" + it.headlines.map((h) =>
+          `<li>${h.link
+            ? `<a href="${esc(h.link)}" target="_blank" rel="noopener">${
+                esc(h.title)}</a>`
+            : esc(h.title)}` +
+          (h.source
+            ? ` <span style="color:var(--muted)">— ${esc(h.source)}</span>` : "") +
+          "</li>").join("") + "</ul>";
+      }
+      html += `<div class="ti-item"><div class="ti-top">` +
+        `<span class="ti-name">${nm}</span>${badges.join("")}</div>${news}</div>`;
+    });
+    box.innerHTML = html;
+  }
+
+  async function loadInflections() {
+    const box = $("themeInflections");
+    if (!box) return;
+    const reqDate = state.themeDate;
+    const tickers = selectedList();
+    if (!reqDate || !tickers.length) {
+      box.innerHTML = `<div class="ti-head">⚡ ` +
+        (reqDate ? esc(reqDate) + " 변곡점" : "변곡점") +
+        ` · 뉴스 — 종목을 선택하면 표시됩니다.</div>`;
+      return;
+    }
+    box.innerHTML = `<div class="ti-head">⚡ ${
+      esc(reqDate)} 선택 종목 변곡점 · 뉴스 불러오는 중…</div>`;
+    try {
+      const params = new URLSearchParams({ date: reqDate,
+                                           tickers: tickers.join(",") });
+      const res = await fetch(API.themeInflections + "?" + params.toString());
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      if (state.themeDate !== reqDate) return;   // superseded by a newer pick
+      state.themeInflections = data;
+      renderInflections(data);
+    } catch (err) {
+      if (state.themeDate !== reqDate) return;
+      box.innerHTML =
+        `<div class="ti-head" style="color:#B45309">변곡점 수집 실패: ${
+          esc(err.message)}</div>`;
+    }
+  }
+
+  // Load the theme cards (+ inflections) for state.themeDate.
+  async function gotoThemeDate(iso, opts = {}) {
+    state.themeDate = clampThemeDate(iso);
+    updateThemeDateUI();
+    await Promise.all([loadThemes(!!opts.refresh), loadInflections()]);
+  }
+
+  async function loadThemes(force) {
+    const btn = $("themeRefreshBtn");
+    const reqDate = state.themeDate;
+    state.themeLoading = true;
+    if (btn) btn.disabled = true;
+    setThemeStatus(force ? "주도 테마를 새로 수집하는 중… (최대 20초)"
+                         : "주도 테마 수집 중…");
+    const params = new URLSearchParams();
+    if (reqDate) params.set("date", reqDate);
+    if (force) params.set("refresh", "1");
+    try {
+      const res = await fetch(API.themes +
+        (params.toString() ? "?" + params.toString() : ""));
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      if (reqDate && state.themeDate && state.themeDate !== reqDate) {
+        return;                                  // superseded by a newer pick
+      }
+      renderThemes(data);
+    } catch (err) {
+      setThemeStatus("테마 수집 실패: " + err.message, true);
+      $("themeCards").innerHTML =
+        `<div class="cat-empty">주도 업종·테마를 불러오지 못했습니다.</div>`;
+    } finally {
+      state.themeLoading = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // ── Events ─────────────────────────────────────────────────────────────────
+  $("applyBtn").addEventListener("click", refreshData);
+  $("metric").addEventListener("change", drawChart);
+  $("start").addEventListener("change", refreshData);
+  $("end").addEventListener("change", () => {
+    refreshData();
+    // Keep the theme card in sync with the chart's chosen end date.
+    if ($("end").value) gotoThemeDate($("end").value);
+  });
+
+  // Interval segment buttons: switch bar interval + auto-fit the range.
+  document.querySelectorAll("#intervalSeg button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#intervalSeg button")
+        .forEach((b) => b.classList.remove("on"));
+      btn.classList.add("on");
+      state.interval = btn.dataset.interval;
+      applyIntervalRange(true);
+      refreshData();
+    });
+  });
+
+  $("maToggle").addEventListener("change", () => {
+    state.showMA = $("maToggle").checked;
+    drawChart();
+  });
+
+  $("detailBack").addEventListener("click", hideDetail);
+  $("catRefreshBtn").addEventListener("click", () => loadCatalysts(true));
+
+  // Daily leading-theme strip: session tabs + trading-day nav + refresh.
+  document.querySelectorAll("#themeTabs button").forEach((btn) => {
+    btn.addEventListener("click", () => setThemeSession(btn.dataset.session));
+  });
+  $("themeRefreshBtn").addEventListener("click", () => loadThemes(true));
+  $("themePrevBtn").addEventListener("click", () => {
+    if (state.themeDate) gotoThemeDate(prevTradingDay(state.themeDate));
+  });
+  $("themeNextBtn").addEventListener("click", () => {
+    if (state.themeDate) gotoThemeDate(nextTradingDay(state.themeDate));
+  });
+  $("themeDateInput").addEventListener("change", () => {
+    const v = $("themeDateInput").value;
+    if (v) gotoThemeDate(v);
+  });
+
+  // Market tabs: switch the chip list only; `state.selected` is preserved so
+  // US + KR picks accumulate onto the same comparison chart.
+  document.querySelectorAll("#marketTabs button").forEach((btn) => {
+    btn.addEventListener("click", () => setActiveMarket(btn.dataset.market));
+  });
+
+  // "현재 탭 전체 선택": add every ticker shown in the active market tab.
+  $("allBtn").addEventListener("click", () => {
+    state.allTickers
+      .filter((t) => (t.market || "US") === state.activeMarket)
+      .forEach((t) => state.selected.add(t.ticker));
+    renderMarketTabs(); syncChipUI(); refreshData();
+  });
+  $("noneBtn").addEventListener("click", () => {
+    state.selected.clear();
+    renderMarketTabs(); syncChipUI(); refreshData();
+  });
+  $("top10Btn").addEventListener("click", () => {
+    state.selected.clear();
+    state.summary.slice()
+      .sort((a, b) => (b.pct_change ?? -Infinity) - (a.pct_change ?? -Infinity))
+      .slice(0, 10)
+      .forEach((s) => state.selected.add(s.ticker));
+    if (state.selected.size === 0) {
+      state.allTickers.slice(0, 10).forEach((t) => state.selected.add(t.ticker));
+    }
+    renderMarketTabs(); syncChipUI(); refreshData();
+  });
+
+  $("refreshBtn").addEventListener("click", async () => {
+    const btn = $("refreshBtn");
+    btn.disabled = true;
+    setStatus("yfinance에서 최신 데이터를 내려받는 중…");
+    try {
+      const res = await fetch(API.refresh, { method: "POST" });
+      const data = await res.json();
+      const r = data.result;
+      setStatus(`갱신 완료: ${r.rows}행 upsert · DB ${data.date_min} ~ ${data.date_max}`);
+      await loadTickers(false);
+    } catch (err) {
+      setStatus("갱신 실패: " + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // Autocomplete wiring.
+  const nt = $("newTicker");
+  nt.addEventListener("input", openSuggest);
+  nt.addEventListener("focus", openSuggest);
+  nt.addEventListener("blur", () => setTimeout(closeSuggest, 150));
+  nt.addEventListener("keydown", (ev) => {
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      suggestIdx = Math.min(suggestIdx + 1, suggestItems.length - 1);
+      openSuggest();
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      suggestIdx = Math.max(suggestIdx - 1, -1);
+      openSuggest();
+    } else if (ev.key === "Enter") {
+      ev.preventDefault();
+      const s = suggestIdx >= 0 ? suggestItems[suggestIdx] : null;
+      addTicker(s ? s.ticker : nt.value);
+    } else if (ev.key === "Escape") {
+      closeSuggest();
+    }
+  });
+  $("addBtn").addEventListener("click", () => addTicker($("newTicker").value));
+
+  // ── Init ───────────────────────────────────────────────────────────────────
+  setThemeSession(defaultThemeSession());
+  (async () => {
+    try {
+      // Guarantee the default NVDA + AAPL comparison exists before the first
+      // render (missing symbols are backfilled from yfinance via the API).
+      await ensureDefaultTickers();
+      await loadTickers();
+    } catch (err) {
+      setStatus("초기화 실패: " + err.message, true);
+    }
+    // Default theme date = the most recent trading day in the DB.
+    const latest = state.lastRange.latest || state.lastRange.max
+      || isoOfUTC(kstNow());
+    gotoThemeDate(latest).catch((err) =>
+      setThemeStatus("테마 수집 실패: " + err.message, true));
+  })();
+  </script>
+</body>
+</html>

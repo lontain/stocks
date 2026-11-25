@@ -1,0 +1,2 @@
+- Never connect or call paid APIs inside the web app runtime code. Use only free public sources (yfinance, Google News RSS, public Telegram web) or the dedicated free-tier key in `.env`.
+- Preserve existing `stocks.db` tables and data compatibility during any migration.

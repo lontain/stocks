@@ -611,5 +611,3 @@ def get_catalysts(ticker: str, start: str, end: str, max_days: int = 7,
     result = dict(result)
     result["cached"] = False
     return result
-
-```

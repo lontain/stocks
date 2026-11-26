@@ -197,6 +197,15 @@
   .ti-news li { margin: 1px 0; }
   .ti-news a { color: var(--accent); text-decoration: none; }
   .ti-news a:hover { text-decoration: underline; }
+  .chip .focus-btn {
+    margin-left: 2px; font-size: 10px; padding: 1px 5px;
+    border-radius: 999px; border: 1px solid var(--border);
+    background: #fff; color: var(--muted);
+  }
+  .chip .focus-btn:hover, .chip .focus-btn.on {
+    border-color: var(--accent); color: var(--accent); background: #EFF6FF;
+  }
+  tr.focused { background: #EFF6FF !important; }
 </style>
 </head>
 <body>
@@ -268,8 +277,11 @@
         </label>
       </div>
       <div class="row-between" style="margin-bottom:4px;">
-        <span class="status" id="chartInfo"></span>
-      </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button id="backToCompareBtn" style="display:none;font-size:11px;padding:3px 8px;">← 비교 차트</button>
+            <span class="status" id="chartInfo"></span>
+          </div>
+        </div>
       <div class="chart-wrap">
         <canvas id="priceChart"></canvas>
       </div>
@@ -277,9 +289,12 @@
 
     <div class="panel">
       <div class="row-between">
-        <span class="status" id="catTickerLabel">–</span>
-        <button id="catRefreshBtn" style="font-size:11.5px; padding:4px 9px;">🔄 새로고침</button>
-      </div>
+          <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
+            <span class="status" id="catTickerLabel">–</span>
+            <select id="catTickerSelect" style="display:none;font-size:11.5px;padding:3px 7px;max-width:170px;"></select>
+          </div>
+          <button id="catRefreshBtn" style="font-size:11.5px; padding:4px 9px;">🔄 새로고침</button>
+        </div>
       <div style="margin-top:4px;"><span class="pill-note" id="catStatus"></span></div>
       <div class="cat-scroll">
         <div class="cat-list" id="catList">
@@ -383,6 +398,8 @@
     themeLoading: false,
     themeDate: null,        // selected theme date (YYYY-MM-DD)
     themeInflections: null, // last /api/theme-inflections payload
+    focusTicker: null,      // 하단 캔들/기사 패널이 포커스한 단일 종목
+    chartMode: "auto",      // "auto" (1개=캔들, 다수=비교) | "candle" (다수 선택 중 단일 포커스)
   };
   // High-contrast palette. Colors are assigned *sequentially by the current
   // chart selection order* (0, 1, 2, …) — see colorForSelected() — so the
@@ -625,10 +642,11 @@
       .filter((t) => (t.market || "US") === state.activeMarket)
       .forEach((t) => {
         const color = colorForSelected(t.ticker);
-        const isKR = (t.market || "US") === "KR";
-        // Korean chips show "삼성전자 005930.KS"; US chips show the symbol.
+        const isKR = (t.market || "US") === "KR" ||
+          String(t.ticker).endsWith(".KS") || String(t.ticker).endsWith(".KQ");
+        // Korean chips show Korean name only; US chips show the symbol.
         const labelTxt = isKR && t.name && t.name !== t.ticker
-          ? `${t.name} <span style="color:var(--muted);font-size:10.5px;">${t.ticker}</span>`
+          ? t.name
           : t.ticker;
         const label = document.createElement("label");
         label.className = "chip";
@@ -647,6 +665,18 @@
           syncChipUI();
           refreshData();
         });
+        // renderChips() 내부 label.innerHTML 교체
+        label.innerHTML = `<input type="checkbox" value="${t.ticker}" />`
+          + `<span class="dot" style="color:${color}">●</span>`
+          + `<span>${labelTxt}</span>`
+          + `<button type="button" class="focus-btn" title="비교 목록을 유지한 채 이 종목 차트·기사 보기">보기</button>`
+          + `<span class="rm" title="종목 삭제">&times;</span>`;
+
+        // 보기 버튼 클릭 -> 체크 목록 안 건드리고 포커스만 전환
+        label.querySelector(".focus-btn").addEventListener("click", (ev) => {
+          ev.preventDefault(); ev.stopPropagation();
+          focusTicker(t.ticker, false);
+        });
         const rm = label.querySelector(".rm");
         rm.addEventListener("click", (ev) => {
           ev.preventDefault(); ev.stopPropagation();
@@ -664,6 +694,7 @@
 
   function syncChipUI() {
     const colorMap = selectionColorMap();
+    const active = activeCatalystTicker();
     document.querySelectorAll(".chip").forEach((el) => {
       const ticker = el.dataset.ticker;
       const on = state.selected.has(ticker);
@@ -673,6 +704,8 @@
       // Keep the list dot in lockstep with the color assigned on the chart.
       const dot = el.querySelector(".dot");
       if (dot) dot.style.color = on ? colorMap[ticker] : UNASSIGNED_COLOR;
+      const fb = el.querySelector(".focus-btn");
+      if (fb) fb.classList.toggle("on", ticker === active);
     });
   }
 
@@ -702,15 +735,53 @@
     el.className = "status" + (isErr ? " err" : "");
   }
 
+  function syncCatSelector() {
+    const sel = selectedList();
+    const dd = $("catTickerSelect");
+    const active = activeCatalystTicker();
+    if (!dd) return;
+    if (sel.length <= 1) {
+      dd.style.display = "none";
+      dd.innerHTML = "";
+      return;
+    }
+    dd.style.display = "";
+    dd.innerHTML = sel.map((t) => {
+      const nm = state.names[t] && state.names[t] !== t ? `${state.names[t]} (${t})` : t;
+      return `<option value="${esc(t)}"${t === active ? " selected" : ""}>${esc(nm)}</option>`;
+    }).join("");
+  }
+
+  async function focusTicker(ticker, openDetail = true) {
+    if (!ticker) return;
+    if (!state.selected.has(ticker)) {
+      state.selected.add(ticker);
+      renderMarketTabs();
+    }
+    state.focusTicker = ticker;
+    state.catalystTicker = ticker;
+    if (selectedList().length > 1) {
+      state.chartMode = "candle";
+    }
+    syncChipUI();
+    syncCatSelector();
+    const tasks = [refreshData()];
+    if (openDetail) tasks.push(showDetail(ticker));
+    await Promise.all(tasks);
+  }
+
   async function refreshData() {
     const tickers = selectedList();
     saveSelection();                 // remember the current selection (v2 key)
+    syncCatSelector();
     if (tickers.length === 0) {
       state.dates = []; state.series = {}; state.summary = [];
       state.localDates = {}; state.aligned = false;
+      state.focusTicker = null; state.chartMode = "auto";
+      $("backToCompareBtn").style.display = "none";
       drawChart(); renderSummary();
       $("chartInfo").textContent = "종목을 선택하세요";
-      hideDetail();
+      hideDetail(false);
       setCatStatus("종목을 선택하세요");
       $("catTickerLabel").textContent = "–";
       $("catList").innerHTML =
@@ -720,17 +791,20 @@
       return;
     }
     setStatus("불러오는 중…");
+    const focus = activeCatalystTicker();
+    const useSingleCandle = tickers.length === 1 || (state.chartMode === "candle" && focus);
+    $("backToCompareBtn").style.display =
+      (tickers.length > 1 && useSingleCandle) ? "" : "none";
 
-    // Single selection → Korean candlestick chart (OHLCV).
-    if (tickers.length === 1) {
-      await refreshSingle(tickers[0]);
+    if (useSingleCandle) {
+      await refreshSingle(focus, tickers);
     } else {
       await refreshMulti(tickers);
     }
     loadInflections();
   }
 
-  async function refreshSingle(ticker) {
+  async function refreshSingle(ticker, summaryTickers) {
     const params = new URLSearchParams({ ticker, interval: state.interval });
     if (state.interval === "30m") {
       params.set("start", $("start").value || "");
@@ -766,7 +840,7 @@
       state.series = {};
       state.localDates = {};
       state.aligned = false;
-      state.summary = await fetchSummary([ticker]);
+      state.summary = await fetchSummary(summaryTickers || [ticker]);
       drawChart();
       renderSummary();
       const disp = state.names[ticker] && state.names[ticker] !== ticker
@@ -876,15 +950,16 @@
     const ctx = $("priceChart").getContext("2d");
     if (state.chart) { state.chart.destroy(); state.chart = null; }
 
+    const sel = selectedList();
     const single = state.bars && state.bars.length &&
-                   selectedList().length === 1;
+                   (sel.length === 1 || state.chartMode === "candle");
     if (single) return drawCandles(ctx);
     return drawLines(ctx);
   }
 
   function drawCandles(ctx) {
     const bars = state.bars;
-    const ticker = selectedList()[0];       // single selection context
+    const ticker = activeCatalystTicker() || selectedList()[0];
     const labels = bars.map((b) => b.date);
     const closes = bars.map((b) => b.close);
 
@@ -1193,9 +1268,10 @@
         `<td>${fmtCur(s.last, s.ticker)}</td>` +
         `<td class="${cls}">${fmtCur(s.change, s.ticker)}</td>` +
         `<td class="${cls}">${fmtPct(s.pct_change)}</td>`;
+      if (s.ticker === activeCatalystTicker()) tr.classList.add("focused");
       tr.style.cursor = "pointer";
-      tr.title = `${s.ticker} 클릭 → 종료일 기준 이전 20영업일 상세`;
-      tr.addEventListener("click", () => showDetail(s.ticker));
+      tr.title = `${s.ticker} 클릭 → 20일 종가 + 캔들 차트 + 변곡점 기사 동시 동기화`;
+      tr.addEventListener("click", () => focusTicker(s.ticker, true));
       tbody.appendChild(tr);
     });
     if (rows.length === 0) {
@@ -1312,15 +1388,20 @@
     }
   }
 
-  function hideDetail() {
+  function hideDetail(restoreCompare = true) {
     state.detailTicker = null;
     setRightView("summary");
+    if (restoreCompare && state.chartMode === "candle") {
+      state.chartMode = "auto";
+      refreshData();
+    }
   }
 
   // ── Bottom-right panel: inflection-point catalysts ────────────────────────
   function activeCatalystTicker() {
     const sel = selectedList();
     if (sel.length === 1) return sel[0];
+    if (state.focusTicker && sel.includes(state.focusTicker)) return state.focusTicker;
     if (state.catalystTicker && sel.includes(state.catalystTicker)) {
       return state.catalystTicker;
     }
@@ -1450,7 +1531,17 @@
       }
 
       if (!card.headlines?.length && !card.ratings?.length && !card.reddit?.length) {
-        html += `<div class="cat-empty">이 변곡점에 대한 수집 결과가 없습니다.</div>`;
+        if (card.market_themes && card.market_themes.length) {
+          html += `<div class="cat-section"><h4>개별 뉴스 없음 · 당일 시장 주도 테마</h4><ul>`;
+          card.market_themes.forEach((mt) => {
+            const leads = (mt.leaders || []).length ? ` (${mt.leaders.map(esc).join(", ")})` : "";
+            html += `<li><strong>${esc(mt.theme)}</strong>${leads}` +
+              (mt.reason ? ` <span class="src">— ${esc(mt.reason)}</span>` : "") + `</li>`;
+          });
+          html += `</ul></div>`;
+        } else {
+          html += `<div class="cat-empty">이 변곡점에 대한 수집 결과가 없습니다.</div>`;
+        }
       }
 
       el.innerHTML = html;
@@ -1934,7 +2025,22 @@
     drawChart();
   });
 
-  $("detailBack").addEventListener("click", hideDetail);
+  $("detailBack").addEventListener("click", () => hideDetail(true));
+  $("backToCompareBtn").addEventListener("click", () => {
+    state.chartMode = "auto";
+    hideDetail(false);
+    refreshData();
+  });
+  $("catTickerSelect").addEventListener("change", (ev) => {
+    const t = ev.target.value;
+    if (!t) return;
+    state.focusTicker = t;
+    state.catalystTicker = t;
+    syncChipUI();
+    if (state.rightView === "detail") showDetail(t);
+    if (state.chartMode === "candle") refreshData();
+    else loadCatalysts(false);
+  });
   $("catRefreshBtn").addEventListener("click", () => loadCatalysts(true));
 
   // Daily leading-theme strip: session tabs + trading-day nav + refresh.

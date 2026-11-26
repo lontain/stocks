@@ -46,15 +46,13 @@ BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "stocks.db"
 CSV_PATH = BASE_DIR / "stock_close_prices_202601.csv"
 
-# The original 26 US symbols, with "RT" (not a valid Yahoo Finance symbol)
-# corrected to "RTX" (RTX Corporation).
-# AAPL/NVDA lead the list so the dashboard's default selection (NVDA + AAPL)
-# and its chip ordering resolve them first.
+# Integrated default US universe (deduplicated). Includes the AAPL/NVDA pair
+# used by the dashboard's default comparison selection.
 TICKERS: list[str] = [
-    "AAPL", "NVDA",
-    "JPM", "GS", "CHKP", "MRNA", "ABBV", "UNH", "XOM", "CEG", "VST",
-    "CAT", "GEV", "RTX", "WMT", "MCD", "FCX", "PLD", "CRWD", "PANW",
-    "NVO", "LMT", "NKE", "BA", "COIN", "RKLB", "OKLO", "CRWV",
+    "SPY", "QQQ", "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA",
+    "AVGO", "JPM", "GS", "BRK-B", "LLY", "UNH", "ABBV", "CEG", "VST",
+    "GEV", "CAT", "LMT", "RTX", "WMT", "COST", "MCD", "NFLX", "CRWD",
+    "PLTR", "COIN", "NOK",
 ]
 
 # Korean (KRX) headline universe. Symbols carry the Yahoo Finance exchange
@@ -64,8 +62,8 @@ KR_TICKERS: list[str] = [
     "000660.KS",  # SK하이닉스
     "373220.KS",  # LG에너지솔루션
     "005380.KS",  # 현대차
-    "207940.KS",  # 삼성바이오로직스
     "000270.KS",  # 기아
+    "207940.KS",  # 삼성바이오로직스
     "068270.KS",  # 셀트리온
     "105560.KS",  # KB금융
     "035420.KS",  # NAVER
@@ -73,8 +71,25 @@ KR_TICKERS: list[str] = [
     "005490.KS",  # POSCO홀딩스
     "034020.KS",  # 두산에너빌리티
     "012450.KS",  # 한화에어로스페이스
-    "247540.KQ",  # 에코프로비엠
+    "329180.KS",  # HD현대중공업
+    "064350.KS",  # 현대로템
     "196170.KQ",  # 알테오젠
+    "055550.KS",  # 신한지주
+    "006800.KS",  # 미래에셋증권
+    "042660.KS",  # 한화오션
+    "403870.KQ",  # HPSP
+    "088350.KS",  # 한화생명
+    "218410.KQ",  # RFHIC
+    "089970.KQ",  # 브이엠
+    "010120.KS",  # LS ELECTRIC
+    "161890.KS",  # 한국콜마
+    "356680.KQ",  # 엑스게이트
+    "382900.KQ",  # 범한퓨얼셀
+    "093370.KS",  # 후성
+    "466100.KQ",  # 클로봇
+    "007810.KS",  # 코리아써키트
+    "010170.KQ",  # 대한광통신
+    "056090.KQ",  # 시지메드텍
 ]
 
 # Combined default universe (US first, then KR) used when a fresh DB is seeded.
@@ -82,34 +97,36 @@ ALL_TICKERS: list[str] = TICKERS + KR_TICKERS
 
 # Friendly display names (falls back to the symbol when unknown).
 TICKER_NAMES: dict[str, str] = {
+    "SPY": "SPDR S&P 500 ETF",
+    "QQQ": "Invesco QQQ Trust",
     "AAPL": "Apple",
+    "MSFT": "Microsoft",
     "NVDA": "NVIDIA",
+    "GOOGL": "Alphabet",
+    "AMZN": "Amazon",
+    "META": "Meta Platforms",
+    "TSLA": "Tesla",
+    "AVGO": "Broadcom",
     "JPM": "JPMorgan Chase & Co.",
     "GS": "Goldman Sachs Group",
-    "CHKP": "Check Point Software",
-    "MRNA": "Moderna",
-    "ABBV": "AbbVie",
+    "BRK-B": "Berkshire Hathaway",
+    "LLY": "Eli Lilly",
     "UNH": "UnitedHealth Group",
-    "XOM": "Exxon Mobil",
+    "ABBV": "AbbVie",
     "CEG": "Constellation Energy",
     "VST": "Vistra Corp.",
-    "CAT": "Caterpillar",
     "GEV": "GE Vernova",
+    "CAT": "Caterpillar",
+    "LMT": "Lockheed Martin",
     "RTX": "RTX Corporation",
     "WMT": "Walmart",
+    "COST": "Costco Wholesale",
     "MCD": "McDonald's",
-    "FCX": "Freeport-McMoRan",
-    "PLD": "Prologis",
+    "NFLX": "Netflix",
     "CRWD": "CrowdStrike",
-    "PANW": "Palo Alto Networks",
-    "NVO": "Novo Nordisk",
-    "LMT": "Lockheed Martin",
-    "NKE": "Nike",
-    "BA": "Boeing",
+    "PLTR": "Palantir Technologies",
     "COIN": "Coinbase Global",
-    "RKLB": "Rocket Lab",
-    "OKLO": "Oklo Inc.",
-    "CRWV": "CoreWeave",
+    "NOK": "Nokia",
 }
 
 # Korean display names (stored in the DB and shown in the UI).
@@ -118,8 +135,8 @@ KR_TICKER_NAMES: dict[str, str] = {
     "000660.KS": "SK하이닉스",
     "373220.KS": "LG에너지솔루션",
     "005380.KS": "현대차",
-    "207940.KS": "삼성바이오로직스",
     "000270.KS": "기아",
+    "207940.KS": "삼성바이오로직스",
     "068270.KS": "셀트리온",
     "105560.KS": "KB금융",
     "035420.KS": "NAVER",
@@ -127,8 +144,25 @@ KR_TICKER_NAMES: dict[str, str] = {
     "005490.KS": "POSCO홀딩스",
     "034020.KS": "두산에너빌리티",
     "012450.KS": "한화에어로스페이스",
-    "247540.KQ": "에코프로비엠",
+    "329180.KS": "HD현대중공업",
+    "064350.KS": "현대로템",
     "196170.KQ": "알테오젠",
+    "055550.KS": "신한지주",
+    "006800.KS": "미래에셋증권",
+    "042660.KS": "한화오션",
+    "403870.KQ": "HPSP",
+    "088350.KS": "한화생명",
+    "218410.KQ": "RFHIC",
+    "089970.KQ": "브이엠",
+    "010120.KS": "LS ELECTRIC",
+    "161890.KS": "한국콜마",
+    "356680.KQ": "엑스게이트",
+    "382900.KQ": "범한퓨얼셀",
+    "093370.KS": "후성",
+    "466100.KQ": "클로봇",
+    "007810.KS": "코리아써키트",
+    "010170.KQ": "대한광통신",
+    "056090.KQ": "시지메드텍",
 }
 
 # All known display names (US + KR).
@@ -790,7 +824,9 @@ def remove_ticker(ticker: str, drop_prices: bool = True,
     """Unregister `ticker` and (optionally) delete its stored prices.
 
     Prices are deleted *before* the `tickers` row to satisfy the
-    `prices.ticker -> tickers.ticker` foreign key (with foreign_keys=ON).
+    `prices.ticker -> tickers.ticker` foreign key (with foreign_keys=ON). The
+    additive `monthly_prices` child table is always cleared as well, otherwise
+    the FK check aborts the delete for any ticker with monthly history.
     """
     ticker = ticker.strip().upper()
     init_db(db_path)
@@ -800,6 +836,7 @@ def remove_ticker(ticker: str, drop_prices: bool = True,
             # Children first (FK is enforced).
             cur2 = conn.execute("DELETE FROM prices WHERE ticker = ?", (ticker,))
             deleted = cur2.rowcount
+        conn.execute("DELETE FROM monthly_prices WHERE ticker = ?", (ticker,))
         cur = conn.execute("DELETE FROM tickers WHERE ticker = ?", (ticker,))
         removed_meta = cur.rowcount
     if not removed_meta and not deleted:

@@ -1,0 +1,47 @@
+name: Update stocks.db
+
+on:
+  schedule:
+    # 평일 07:10 UTC (한국시간 16:10, 한국 장 마감 후)
+    - cron: "10 7 * * 1-5"
+    # 평일 22:10 UTC (한국시간 익일 07:10, 미국 정규장 마감 후)
+    - cron: "10 22 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-stocks-db
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Update database
+        run: python -c "import stock_data as sd; sd.update_db()"
+
+      - name: Commit and push changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if [ -n "$(git status --porcelain -- stocks.db)" ]; then
+            git add stocks.db
+            git commit -m "chore: auto-update stocks.db [skip ci]"
+            git push
+          else
+            echo "No changes in stocks.db; nothing to commit."
+          fi

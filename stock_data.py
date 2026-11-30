@@ -656,7 +656,9 @@ def update_db(tickers=None, start: str | None = None,
           f"{effective_start} -> {(pd.Timestamp(end) - pd.Timedelta(days=1)).date()}")
 
     records = []
-    for ticker in pending:
+    for i, ticker in enumerate(pending):
+        if i > 0:
+            time.sleep(0.5)
         frame = fetch_one_ticker_ohlcv(ticker, fetch_start[ticker], end)
         if frame is None or frame.empty:
             summary["empty"].append(ticker)

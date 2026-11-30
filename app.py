@@ -355,20 +355,16 @@ def api_theme_inflections(
 
 @app.post("/api/refresh")
 def api_refresh() -> dict:
-    """Incrementally download the latest closes and upsert them into the DB.
+    """Incrementally download the latest daily closes and upsert them into the DB.
 
-    Also refreshes the full-history monthly store (yfinance ``period="max"``)
-    so the monthly chart keeps its complete listing history and MA5/MA20/MA60
-    warm-up buffer.
+    The full-history monthly store is intentionally *not* refreshed here: doing
+    so re-fetched every ticker on each manual refresh and doubled the number of
+    Yahoo Finance requests, triggering 429/401 throttling. Monthly history is
+    built separately via ``backfill_monthly`` when needed.
     """
     summary = sd.update_db()
-    try:
-        monthly = sd.backfill_monthly()
-    except Exception as exc:  # noqa: BLE001 - monthly refresh is best-effort
-        monthly = {"error": str(exc)}
     lo, hi = sd.get_date_range()
-    return {"result": summary, "monthly": monthly,
-            "date_min": lo, "date_max": hi}
+    return {"result": summary, "date_min": lo, "date_max": hi}
 
 
 if __name__ == "__main__":

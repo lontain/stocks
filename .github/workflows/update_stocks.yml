@@ -18,6 +18,8 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
+    env:
+      RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -42,6 +44,16 @@ jobs:
             git add stocks.db
             git commit -m "chore: auto-update stocks.db [skip ci]"
             git push
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "No changes in stocks.db; nothing to commit."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
+        id: push
+
+      - name: Trigger Render deploy
+        if: steps.push.outputs.changed == 'true' && env.RENDER_DEPLOY_HOOK != ''
+        env:
+          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          curl -fsS -X POST "$RENDER_DEPLOY_HOOK"

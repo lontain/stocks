@@ -202,8 +202,12 @@
     border-radius: 999px; border: 1px solid var(--border);
     background: #fff; color: var(--muted);
   }
-  .chip .focus-btn:hover, .chip .focus-btn.on {
+  .chip .focus-btn:hover {
     border-color: var(--accent); color: var(--accent); background: #EFF6FF;
+  }
+  .chip .focus-btn.on {
+    border-color: var(--accent); color: #fff; background: var(--accent);
+    font-weight: 600;
   }
   tr.focused { background: #EFF6FF !important; }
 </style>
@@ -648,53 +652,77 @@
         const labelTxt = isKR && t.name && t.name !== t.ticker
           ? t.name
           : t.ticker;
-        const label = document.createElement("label");
-        label.className = "chip";
-        label.dataset.ticker = t.ticker;
-        label.title = t.name;
-        label.innerHTML =
+        // Use a <div> container (not <label>) so clicking the chip body and
+        // the inner checkbox never double-toggle the same selection.
+        const chip = document.createElement("div");
+        chip.className = "chip";
+        chip.dataset.ticker = t.ticker;
+        chip.title = t.name;
+        chip.innerHTML =
           `<input type="checkbox" value="${t.ticker}" />` +
           `<span class="dot" style="color:${color}">●</span>` +
-          `<span>${labelTxt}</span>` +
+          `<span class="chip-label">${labelTxt}</span>` +
+          `<button type="button" class="focus-btn" title="비교 목록을 유지한 채 이 종목 차트·기사 보기">보기</button>` +
           `<span class="rm" title="종목 삭제">&times;</span>`;
-        const cb = label.querySelector("input");
-        cb.addEventListener("change", () => {
-          if (cb.checked) state.selected.add(t.ticker);
-          else state.selected.delete(t.ticker);
-          renderMarketTabs();
-          syncChipUI();
-          refreshData();
-        });
-        // renderChips() 내부 label.innerHTML 교체
-        label.innerHTML = `<input type="checkbox" value="${t.ticker}" />`
-          + `<span class="dot" style="color:${color}">●</span>`
-          + `<span>${labelTxt}</span>`
-          + `<button type="button" class="focus-btn" title="비교 목록을 유지한 채 이 종목 차트·기사 보기">보기</button>`
-          + `<span class="rm" title="종목 삭제">&times;</span>`;
 
-        // 보기 버튼 클릭 -> 체크 목록 안 건드리고 포커스만 전환
-        label.querySelector(".focus-btn").addEventListener("click", (ev) => {
-          ev.preventDefault(); ev.stopPropagation();
-          focusTicker(t.ticker, false);
+        const cb = chip.querySelector("input");
+        cb.addEventListener("click", (ev) => ev.stopPropagation());
+        cb.addEventListener("change", () => {
+          applyChipSelection(t.ticker, cb.checked);
         });
-        const rm = label.querySelector(".rm");
-        rm.addEventListener("click", (ev) => {
+        // Chip body click toggles the ticker; the checkbox and the two action
+        // buttons are handled separately and must never bubble here.
+        chip.addEventListener("click", (ev) => {
+          if (ev.target.closest(".focus-btn") || ev.target.closest(".rm")) return;
+          if (ev.target.matches("input")) return;
+          applyChipSelection(t.ticker, !state.selected.has(t.ticker));
+        });
+
+        // 보기 버튼: 비교 목록과 무관하게 단일 캔들 차트만 토글.
+        chip.querySelector(".focus-btn").addEventListener("click", (ev) => {
+          ev.preventDefault(); ev.stopPropagation();
+          toggleFocusTicker(t.ticker);
+        });
+        chip.querySelector(".rm").addEventListener("click", (ev) => {
           ev.preventDefault(); ev.stopPropagation();
           removeTicker(t.ticker, t.name);
         });
-        box.appendChild(label);
+        box.appendChild(chip);
       });
-    if (!box.children.length) {
+    if (!box.querySelector(".chip")) {
       box.innerHTML = `<span class="status">이 시장에 등록된 종목이 없습니다.</span>`;
     }
+    updateTickerCount();
+  }
+
+  function applyChipSelection(ticker, wantSelected) {
+    if (wantSelected) state.selected.add(ticker);
+    else state.selected.delete(ticker);
+    // Leaving candle view for a ticker that was just evicted from the chart.
+    if (!wantSelected && state.chartMode === "candle" &&
+        state.focusTicker === ticker) {
+      state.chartMode = "auto";
+      state.focusTicker = null;
+      hideDetail(false);
+    }
+    renderMarketTabs();
+    syncChipUI();
+    refreshData();
+  }
+
+  function updateTickerCount() {
+    const n = state.allTickers
+      .filter((t) => (t.market || "US") === state.activeMarket).length;
     $("tickerCount").textContent =
       `${state.activeMarket === "KR" ? "🇰🇷 한국" : "🇺🇸 미국"} ` +
-      `${box.children.length}개 · 전체 선택 ${state.selected.size}개`;
+      `${n}개 · 전체 선택 ${state.selected.size}개`;
+    renderMarketTabs();
   }
 
   function syncChipUI() {
     const colorMap = selectionColorMap();
     const active = activeCatalystTicker();
+    const focusOn = state.chartMode === "candle" ? active : null;
     document.querySelectorAll(".chip").forEach((el) => {
       const ticker = el.dataset.ticker;
       const on = state.selected.has(ticker);
@@ -705,8 +733,13 @@
       const dot = el.querySelector(".dot");
       if (dot) dot.style.color = on ? colorMap[ticker] : UNASSIGNED_COLOR;
       const fb = el.querySelector(".focus-btn");
-      if (fb) fb.classList.toggle("on", ticker === active);
+      if (fb) {
+        const focusing = ticker === focusOn;
+        fb.classList.toggle("on", focusing);
+        fb.textContent = focusing ? "보기중" : "보기";
+      }
     });
+    updateTickerCount();
   }
 
   function selectedList() {
@@ -737,16 +770,18 @@
 
   function syncCatSelector() {
     const sel = selectedList();
-    const dd = $("catTickerSelect");
     const active = activeCatalystTicker();
+    const options = sel.slice();
+    if (active && !options.includes(active)) options.push(active);
+    const dd = $("catTickerSelect");
     if (!dd) return;
-    if (sel.length <= 1) {
+    if (options.length <= 1) {
       dd.style.display = "none";
       dd.innerHTML = "";
       return;
     }
     dd.style.display = "";
-    dd.innerHTML = sel.map((t) => {
+    dd.innerHTML = options.map((t) => {
       const nm = state.names[t] && state.names[t] !== t ? `${state.names[t]} (${t})` : t;
       return `<option value="${esc(t)}"${t === active ? " selected" : ""}>${esc(nm)}</option>`;
     }).join("");
@@ -770,11 +805,31 @@
     await Promise.all(tasks);
   }
 
+  // "보기": independent single-ticker candle toggle. Never touches
+  // `state.selected`; clicking again returns to the comparison chart.
+  async function toggleFocusTicker(ticker) {
+    if (!ticker) return;
+    const on = state.chartMode === "candle" && state.focusTicker === ticker;
+    if (on) {
+      state.chartMode = "auto";
+      hideDetail(false);
+    } else {
+      state.chartMode = "candle";
+      state.focusTicker = ticker;
+      state.catalystTicker = ticker;
+    }
+    syncChipUI();
+    syncCatSelector();
+    await refreshData();
+  }
+
   async function refreshData() {
     const tickers = selectedList();
     saveSelection();                 // remember the current selection (v2 key)
     syncCatSelector();
-    if (tickers.length === 0) {
+    const focus = activeCatalystTicker();
+    const focusedCandle = state.chartMode === "candle" && !!focus;
+    if (tickers.length === 0 && !focusedCandle) {
       state.dates = []; state.series = {}; state.summary = [];
       state.localDates = {}; state.aligned = false;
       state.focusTicker = null; state.chartMode = "auto";
@@ -791,13 +846,12 @@
       return;
     }
     setStatus("불러오는 중…");
-    const focus = activeCatalystTicker();
-    const useSingleCandle = tickers.length === 1 || (state.chartMode === "candle" && focus);
+    const useSingleCandle = tickers.length === 1 || focusedCandle;
     $("backToCompareBtn").style.display =
-      (tickers.length > 1 && useSingleCandle) ? "" : "none";
+      (focusedCandle && tickers.length !== 1) ? "" : "none";
 
     if (useSingleCandle) {
-      await refreshSingle(focus, tickers);
+      await refreshSingle(focus, tickers.length ? tickers : [focus]);
     } else {
       await refreshMulti(tickers);
     }
@@ -840,7 +894,9 @@
       state.series = {};
       state.localDates = {};
       state.aligned = false;
-      state.summary = await fetchSummary(summaryTickers || [ticker]);
+      state.summary = (summaryTickers && summaryTickers.length)
+        ? await fetchSummary(summaryTickers)
+        : [];
       drawChart();
       renderSummary();
       const disp = state.names[ticker] && state.names[ticker] !== ticker
@@ -1393,6 +1449,7 @@
     setRightView("summary");
     if (restoreCompare && state.chartMode === "candle") {
       state.chartMode = "auto";
+      syncChipUI();
       refreshData();
     }
   }
@@ -1400,6 +1457,9 @@
   // ── Bottom-right panel: inflection-point catalysts ────────────────────────
   function activeCatalystTicker() {
     const sel = selectedList();
+    // "보기" can focus a ticker that is not part of the comparison selection,
+    // so the explicit candle focus always wins.
+    if (state.chartMode === "candle" && state.focusTicker) return state.focusTicker;
     if (sel.length === 1) return sel[0];
     if (state.focusTicker && sel.includes(state.focusTicker)) return state.focusTicker;
     if (state.catalystTicker && sel.includes(state.catalystTicker)) {
@@ -1727,6 +1787,10 @@
       const r = data.result;
       setAddStatus(`✓ ${r.ticker} 삭제됨 (${r.prices_deleted}행 제거)`);
       state.selected.delete(ticker);
+      if (state.focusTicker === ticker) {
+        state.focusTicker = null;
+        state.chartMode = "auto";
+      }
       await loadTickers(false);
     } catch (err) {
       setAddStatus("삭제 실패: " + err.message, true);
@@ -2028,7 +2092,9 @@
   $("detailBack").addEventListener("click", () => hideDetail(true));
   $("backToCompareBtn").addEventListener("click", () => {
     state.chartMode = "auto";
+    state.focusTicker = null;
     hideDetail(false);
+    syncChipUI();
     refreshData();
   });
   $("catTickerSelect").addEventListener("change", (ev) => {
@@ -2074,10 +2140,14 @@
   });
   $("noneBtn").addEventListener("click", () => {
     state.selected.clear();
+    state.chartMode = "auto";
+    state.focusTicker = null;
     renderMarketTabs(); syncChipUI(); refreshData();
   });
   $("top10Btn").addEventListener("click", () => {
     state.selected.clear();
+    state.chartMode = "auto";
+    state.focusTicker = null;
     state.summary.slice()
       .sort((a, b) => (b.pct_change ?? -Infinity) - (a.pct_change ?? -Infinity))
       .slice(0, 10)

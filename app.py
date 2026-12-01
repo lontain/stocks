@@ -14,6 +14,7 @@ GET    /api/ohlcv              -> OHLCV candles for one ticker (daily/weekly/mon
 GET    /api/catalysts          -> inflection-point issue/report timeline
 GET    /api/themes             -> daily leading sector/theme summary (open/close)
 GET    /api/theme-inflections  -> price inflections + news on a given date
+POST   /api/translate          -> free Google Translate (ko) for news headlines
 POST   /api/refresh            -> incrementally download latest data from yfinance
 
 Run:
@@ -24,6 +25,11 @@ or:
 
 from __future__ import annotations
 
+import json
+import re
+import threading
+import urllib.parse
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -52,6 +58,56 @@ class NewTicker(BaseModel):
                         description="Yahoo Finance symbol, e.g. AAPL")
     name: str | None = Field(None, max_length=120,
                              description="optional display name")
+
+
+class TranslateRequest(BaseModel):
+    """Request body for batch translation of news headlines."""
+    texts: list[str] = Field(default_factory=list,
+                             max_length=200,
+                             description="headlines / titles to translate to Korean")
+
+
+# In-memory translation cache (source text -> Korean). Bounded implicitly by the
+# variety of headlines; a lock keeps concurrent FastAPI threadpool calls safe.
+_TRANSLATE_CACHE: dict[str, str] = {}
+_TRANSLATE_LOCK = threading.Lock()
+_KOREAN_RE = re.compile(r"[\uac00-\ud7a3]")
+
+
+def _translate_one(text: str) -> str:
+    """Translate one string to Korean via Google's free gtx endpoint.
+
+    Returns the input unchanged when it already contains Korean, when it is
+    blank, or when the free endpoint fails for any reason (never raises).
+    """
+    src = (text or "").strip()
+    if not src or _KOREAN_RE.search(src):
+        return text
+    with _TRANSLATE_LOCK:
+        cached = _TRANSLATE_CACHE.get(src)
+    if cached is not None:
+        return cached
+    try:
+        params = urllib.parse.urlencode(
+            {"client": "gtx", "sl": "auto", "tl": "ko", "dt": "t", "q": src})
+        url = ("https://translate.googleapis.com/translate_a/single?"
+               + params)
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "Mozilla/5.0 (compatible; "
+                                        "StockDashboard/1.0)"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+        parts: list[str] = []
+        for seg in (payload[0] or []):
+            if seg and seg[0]:
+                parts.append(seg[0])
+        out = "".join(parts).strip() or text
+    except Exception:  # noqa: BLE001 - fall back to the original text
+        return text
+    # Only cache a real translation; do not poison the cache on failure.
+    with _TRANSLATE_LOCK:
+        _TRANSLATE_CACHE[src] = out
+    return out
 
 
 def _parse_tickers(tickers: str | None) -> list[str]:
@@ -351,6 +407,19 @@ def api_theme_inflections(
     except Exception as exc:  # noqa: BLE001 - surface a clean error
         raise HTTPException(status_code=502,
                             detail=f"변곡점 수집 실패: {exc}") from exc
+
+
+@app.post("/api/translate")
+def api_translate(payload: TranslateRequest) -> dict:
+    """Translate a batch of headlines to Korean using a free endpoint.
+
+    Uses only the Python standard library (no paid LLM/translation API) and an
+    in-memory cache so repeated sentences are not re-fetched. Strings that
+    already contain Korean, blank strings, and any failed translation are
+    returned unchanged so the endpoint never errors on upstream failures.
+    """
+    translations = [_translate_one(t) for t in payload.texts]
+    return {"translations": translations}
 
 
 @app.post("/api/refresh")

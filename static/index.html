@@ -83,6 +83,10 @@
   .chip .rm:hover { color: var(--up); }
   .mini-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; align-items: center; }
   .mini-actions button { font-size: 11.5px; padding: 4px 9px; }
+  #compareBtn.pending {
+    background: var(--accent); border-color: var(--accent); color: #fff;
+    font-weight: 600;
+  }
   .box-scroll { height: 130px; overflow-y: auto; overflow-x: hidden; padding-right: 4px; }
   .box-scroll::-webkit-scrollbar { width: 8px; }
   .box-scroll::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 4px; }
@@ -232,6 +236,7 @@
         <button id="allBtn">현재 탭 전체 선택</button>
         <button id="noneBtn">전체 해제</button>
         <button id="top10Btn">상위 10개</button>
+        <button id="compareBtn" title="선택한 종목으로 비교 차트·요약을 갱신">비교 차트 보기</button>
         <span class="status" id="tickerCount"></span>
       </div>
     </div>
@@ -297,7 +302,10 @@
             <span class="status" id="catTickerLabel">–</span>
             <select id="catTickerSelect" style="display:none;font-size:11.5px;padding:3px 7px;max-width:170px;"></select>
           </div>
-          <button id="catRefreshBtn" style="font-size:11.5px; padding:4px 9px;">🔄 새로고침</button>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button id="catTranslateBtn" style="font-size:11.5px; padding:4px 9px;">번역 보기</button>
+            <button id="catRefreshBtn" style="font-size:11.5px; padding:4px 9px;">🔄 새로고침</button>
+          </div>
         </div>
       <div style="margin-top:4px;"><span class="pill-note" id="catStatus"></span></div>
       <div class="cat-scroll">
@@ -404,6 +412,12 @@
     themeInflections: null, // last /api/theme-inflections payload
     focusTicker: null,      // 하단 캔들/기사 패널이 포커스한 단일 종목
     chartMode: "auto",      // "auto" (1개=캔들, 다수=비교) | "candle" (다수 선택 중 단일 포커스)
+    chartedTickers: [],     // 실제로 차트·요약에 반영된 종목 목록 (선택과 구분)
+    showTranslation: false, // 변곡점 뉴스·레딧 번역 보기 토글
+    translating: false,     // 번역 요청 진행 중
+    translateCache: new Map(), // 원문 -> 번역문 (브라우저 메모리 캐시)
+    sourceTexts: [],        // 현재 표시 중인 변곡점 원문 (번역 복원용)
+    catalystData: null,     // last rendered /api/catalysts payload
   };
   // High-contrast palette. Colors are assigned *sequentially by the current
   // chart selection order* (0, 1, 2, …) — see colorForSelected() — so the
@@ -459,6 +473,7 @@
     detail: "/api/detail", catalysts: "/api/catalysts",
     tickers: "/api/tickers", refresh: "/api/refresh",
     themes: "/api/themes", themeInflections: "/api/theme-inflections",
+    translate: "/api/translate",
   };
 
   // ── Formatters ─────────────────────────────────────────────────────────────
@@ -705,9 +720,27 @@
       state.focusTicker = null;
       hideDetail(false);
     }
+    // Selection changes are applied locally only; the chart/summary refresh
+    // happens when the user presses "비교 차트 보기" (or the date 조회 button).
     renderMarketTabs();
     syncChipUI();
-    refreshData();
+  }
+
+  // Compare the live selection with what the chart currently shows and flag the
+  // "비교 차트 보기" button when they differ (pending apply).
+  function selectionMatchesChart() {
+    const sel = selectedList();
+    const drawn = state.chartedTickers || [];
+    if (sel.length !== drawn.length) return false;
+    return sel.every((t, i) => t === drawn[i]);
+  }
+
+  function updateCompareBtn() {
+    const btn = $("compareBtn");
+    if (!btn) return;
+    const pending = !selectionMatchesChart();
+    btn.classList.toggle("pending", pending);
+    btn.textContent = pending ? "비교 차트 보기 (변경됨)" : "비교 차트 보기";
   }
 
   function updateTickerCount() {
@@ -740,6 +773,7 @@
       }
     });
     updateTickerCount();
+    updateCompareBtn();
   }
 
   function selectedList() {
@@ -833,9 +867,11 @@
       state.dates = []; state.series = {}; state.summary = [];
       state.localDates = {}; state.aligned = false;
       state.focusTicker = null; state.chartMode = "auto";
+      state.chartedTickers = [];
       $("backToCompareBtn").style.display = "none";
       drawChart(); renderSummary();
       $("chartInfo").textContent = "종목을 선택하세요";
+      updateCompareBtn();
       hideDetail(false);
       setCatStatus("종목을 선택하세요");
       $("catTickerLabel").textContent = "–";
@@ -855,6 +891,7 @@
     } else {
       await refreshMulti(tickers);
     }
+    updateCompareBtn();
     loadInflections();
   }
 
@@ -897,6 +934,7 @@
       state.summary = (summaryTickers && summaryTickers.length)
         ? await fetchSummary(summaryTickers)
         : [];
+      state.chartedTickers = (summaryTickers || []).slice();
       drawChart();
       renderSummary();
       const disp = state.names[ticker] && state.names[ticker] !== ticker
@@ -943,6 +981,7 @@
       state.aligned = !!pData.aligned;
       state.alignNotice = pData.notice || state.alignNotice;
       state.summary = sData.summary;
+      state.chartedTickers = tickers.slice();
       drawChart();
       renderSummary();
       const mix = mixedMarkets(tickers);
@@ -1505,13 +1544,24 @@
     );
 
     if (!data.timeline || data.timeline.length === 0) {
+      state.catalystData = data;
       box.innerHTML =
         `<div class="cat-empty">조회 기간 내 변곡점(±3% 이상 변동 또는 ` +
         `거래량 150% 이상)이 감지되지 않았습니다.</div>`;
       return;
     }
 
-    data.timeline.forEach((card) => {
+    state.catalystData = data;
+    const disp = (text) => {
+      if (!text) return text;
+      if (state.showTranslation) return state.translateCache.get(text) || text;
+      return text;
+    };
+    // Latest date first (backend may already sort, but sort defensively here).
+    const timeline = data.timeline.slice().sort((a, b) =>
+      String(b.date || "").localeCompare(String(a.date || "")));
+
+    timeline.forEach((card) => {
       const pct = card.pct_change;
       const dir = (pct === null || pct === undefined) ? ""
         : (pct >= 0 ? "up" : "down");
@@ -1539,7 +1589,7 @@
       if (card.headlines && card.headlines.length) {
         html += `<div class="cat-section"><h4>주요 원인 헤드라인</h4><ul>`;
         card.headlines.forEach((h) => {
-          const t = esc(h.title);
+          const t = esc(disp(h.title));
           const s2 = h.source
             ? `<span class="src"> — ${esc(h.source)}</span>` : "";
           html += `<li>${h.link
@@ -1573,7 +1623,7 @@
       if (card.reddit && card.reddit.length) {
         html += `<div class="cat-section"><h4>Reddit 반응</h4><ul>`;
         card.reddit.forEach((r) => {
-          const t = esc(r.title);
+          const t = esc(disp(r.title));
           const meta = r.source ? esc(r.source) : "";
           html += `<li>${r.link
             ? `<a href="${esc(r.link)}" target="_blank" rel="noopener">${t}</a>`
@@ -1960,7 +2010,9 @@
       return;
     }
     let html = head;
-    items.forEach((it) => {
+    // Render newest date first (defensive client-side sort by YYYY-MM-DD).
+    items.slice().sort((a, b) =>
+      String(b.date || date).localeCompare(String(a.date || date))).forEach((it) => {
       const pct = it.pct_change;
       const dir = (pct === null || pct === undefined) ? ""
         : (pct >= 0 ? "up" : "down");
@@ -2062,6 +2114,58 @@
     }
   }
 
+  // ── Free translation toggle (news headlines + Reddit titles) ──────────────
+  function currentTranslatableTexts() {
+    const data = state.catalystData;
+    const out = [];
+    const seen = new Set();
+    const push = (t) => {
+      const s = (t || "").trim();
+      if (!s || seen.has(s)) return;
+      seen.add(s);
+      out.push(s);
+    };
+    ((data && data.timeline) || []).forEach((card) => {
+      (card.headlines || []).forEach((h) => push(h.title));
+      (card.reddit || []).forEach((r) => push(r.title));
+    });
+    return out;
+  }
+
+  async function setTranslation(on) {
+    const btn = $("catTranslateBtn");
+    if (on) {
+      const texts = currentTranslatableTexts()
+        .filter((t) => !state.translateCache.has(t));
+      if (texts.length) {
+        state.translating = true;
+        if (btn) { btn.disabled = true; btn.textContent = "번역 중..."; }
+        try {
+          const res = await fetch(API.translate, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ texts }),
+          });
+          const data = await res.json();
+          if (res.ok && Array.isArray(data.translations)) {
+            data.translations.forEach((tr, i) => {
+              const src = texts[i];
+              if (src && typeof tr === "string") state.translateCache.set(src, tr);
+            });
+          }
+        } catch (_err) {
+          // 네트워크 실패 시 원문을 그대로 표시 (에러를 띄우지 않음)
+        } finally {
+          state.translating = false;
+          if (btn) btn.disabled = false;
+        }
+      }
+    }
+    state.showTranslation = on;
+    if (btn) btn.textContent = on ? "원본 보기" : "번역 보기";
+    if (state.catalystData) renderCatalysts(state.catalystData);
+  }
+
   // ── Events ─────────────────────────────────────────────────────────────────
   $("applyBtn").addEventListener("click", refreshData);
   $("metric").addEventListener("change", drawChart);
@@ -2108,6 +2212,10 @@
     else loadCatalysts(false);
   });
   $("catRefreshBtn").addEventListener("click", () => loadCatalysts(true));
+  $("catTranslateBtn").addEventListener("click", () => {
+    if (state.translating) return;
+    setTranslation(!state.showTranslation);
+  });
 
   // Daily leading-theme strip: session tabs + trading-day nav + refresh.
   document.querySelectorAll("#themeTabs button").forEach((btn) => {
@@ -2132,17 +2240,19 @@
   });
 
   // "현재 탭 전체 선택": add every ticker shown in the active market tab.
+  // Batch actions only update the local selection/UI; the chart refreshes on
+  // "비교 차트 보기" (or the date 조회 button).
   $("allBtn").addEventListener("click", () => {
     state.allTickers
       .filter((t) => (t.market || "US") === state.activeMarket)
       .forEach((t) => state.selected.add(t.ticker));
-    renderMarketTabs(); syncChipUI(); refreshData();
+    renderMarketTabs(); syncChipUI();
   });
   $("noneBtn").addEventListener("click", () => {
     state.selected.clear();
     state.chartMode = "auto";
     state.focusTicker = null;
-    renderMarketTabs(); syncChipUI(); refreshData();
+    renderMarketTabs(); syncChipUI();
   });
   $("top10Btn").addEventListener("click", () => {
     state.selected.clear();
@@ -2155,8 +2265,11 @@
     if (state.selected.size === 0) {
       state.allTickers.slice(0, 10).forEach((t) => state.selected.add(t.ticker));
     }
-    renderMarketTabs(); syncChipUI(); refreshData();
+    renderMarketTabs(); syncChipUI();
   });
+
+  // "비교 차트 보기": apply the current selection to the chart + summary.
+  $("compareBtn").addEventListener("click", () => refreshData());
 
   $("refreshBtn").addEventListener("click", async () => {
     const btn = $("refreshBtn");

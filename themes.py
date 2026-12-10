@@ -870,13 +870,13 @@ def annotate_status(open_items: list[dict], close_items: list[dict]
 # ── Orchestration ────────────────────────────────────────────────────────────
 def _build_session(session: str, texts: list[str], date: str,
                    today: str) -> tuple[list[dict], str]:
-    """Summarise one session: Gemini -> Telegram raw text -> Naver (today)."""
-    themes = summarize_with_gemini(texts, session)
-    if themes:
-        return themes, "gemini"
+    """Summarise one session: Telegram structured blocks -> Gemini -> Naver (today)."""
     tg_themes = telegram_fallback(texts)
     if tg_themes:
         return tg_themes, "telegram_fallback"
+    themes = summarize_with_gemini(texts, session)
+    if themes:
+        return themes, "gemini"
     # Naver's theme ranking is real-time, so it is only a sensible fallback
     # for the live (today) view; a historical day returns empty instead of a
     # misleading current-day ranking.

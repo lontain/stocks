@@ -564,5 +564,219 @@ class TestTickerSearchAndKrName(unittest.TestCase):
         self.assertEqual(sd.ticker_name("086520.KQ", self.db_path), "에코프로")
 
 
+class TestTelegramThemeParser(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmp.name) / "tg_themes.db"
+        sd.init_db(self.db_path)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_parses_structured_theme_block_only(self) -> None:
+        valid_block = (
+            "📊 정규장 테마·대장주\n"
+            "07/28 15:30 기준\n"
+            "1. AI(인공지능) | +18.20%\n"
+            "- 코난테크놀로지 | +29.95% | 3.1억 원\n"
+            "- 비큐AI | +21.10% | 7.8억 원\n"
+            "2. 로봇 | +12.45%\n"
+            "- 클로봇 | +15.30% | 5.2억 원\n"
+        )
+        items = th.telegram_fallback([valid_block])
+        self.assertIsNotNone(items)
+        self.assertEqual([t["theme"] for t in items], ["AI(인공지능)", "로봇"])
+        self.assertEqual(items[0]["leaders"], ["코난테크놀로지", "비큐AI"])
+
+    def test_rejects_non_theme_and_leaderless_posts(self) -> None:
+        related_post = (
+            "현대차, 북미 판매 호조\n"
+            "https://example.com/1\n"
+            "[관련 종목]\n"
+            "현대차\n"
+            "(+4.10% · 250,000원)"
+        )
+        feature_post = (
+            "[특징주] 삼성전자, HBM 공급 기대감에 강세\n"
+            "1. 삼성전자 | +5.10%\n"
+            "- 삼성전자 | +5.10%"
+        )
+        krx_top10 = (
+            "📊 KRX 상승률 TOP10\n"
+            "1. 현대차 | +12.3%\n"
+            "2. 유니켐 | +10.1%\n"
+            "3. 삼성전자 | +8.4%"
+        )
+        leaderless_block = (
+            "📊 정규장 테마·대장주\n"
+            "1. LG화학 | +6.5%\n"
+            "2. 유한양행 | +5.1%"
+        )
+        for raw in (related_post, feature_post, krx_top10, leaderless_block):
+            self.assertIsNone(th.telegram_fallback([raw]))
+
+    def test_past_date_without_theme_post_persists_empty(self) -> None:
+        msgs = [
+            {
+                "id": 100,
+                "dt": th.datetime(2026, 7, 28, 15, 40, tzinfo=th.KST),
+                "date": "2026-07-28",
+                "session": "close",
+                "text": "삼성전자 실적 발표\n[관련 종목]\n삼성전자\n(+3.2%)",
+            }
+        ]
+        with patch.object(th, "fetch_messages_for_date", return_value=msgs), \
+             patch.object(th, "summarize_with_gemini", return_value=None):
+            res = th.build_response(date="2026-07-28", db_path=self.db_path)
+
+        self.assertEqual(res["close"]["themes"], [])
+        self.assertEqual(res["close"]["source"], "none")
+        cached = th.load_themes("2026-07-28", "close", db_path=self.db_path)
+        self.assertEqual(cached["themes"], [])
+        self.assertEqual(cached["source"], "none")
+
+    def test_cleanup_invalid_cached_themes(self) -> None:
+        th.save_themes(
+            "2026-07-28",
+            "close",
+            [{"theme": "현대차", "leaders": ["현대차"], "reason": "현대차 실적 호조"}],
+            "telegram_fallback",
+            db_path=self.db_path,
+        )
+        th.save_themes(
+            "2026-07-31",
+            "open",
+            [{"theme": "LG화학", "leaders": [], "reason": "텔레그램 실시간 테마 · +5.0%"}],
+            "telegram_fallback",
+            db_path=self.db_path,
+        )
+        th.save_themes(
+            "2026-11-05",
+            "close",
+            [{"theme": "방산", "leaders": ["한화에어로스페이스"], "reason": "텔레그램 실시간 테마 · +12.0%"}],
+            "telegram_fallback",
+            db_path=self.db_path,
+        )
+        deleted = th.cleanup_invalid_cached_themes(self.db_path)
+        self.assertEqual(deleted, 2)
+        self.assertIsNone(th.load_themes("2026-07-28", "close", db_path=self.db_path))
+        self.assertIsNone(th.load_themes("2026-07-31", "open", db_path=self.db_path))
+        self.assertIsNotNone(th.load_themes("2026-11-05", "close", db_path=self.db_path))
+
+
+class TestCatalystNewsFiltering(unittest.TestCase):
+    @staticmethod
+    def _build_rss(items: list[tuple[str, str, str, str]]) -> bytes:
+        rows = []
+        for title, link, source, pub in items:
+            rows.append(
+                f"<item><title>{title}</title><link>{link}</link>"
+                f"<pubDate>{pub}</pubDate><source>{source}</source></item>"
+            )
+        xml = f"<rss><channel>{''.join(rows)}</channel></rss>"
+        return xml.encode("utf-8")
+
+    def test_html_unescape_and_source_stripping(self) -> None:
+        rss_bytes = self._build_rss([
+            (
+                "<![CDATA[삼성전자 &quot;HBM4 수주&quot; &amp; &#39;신고가&#39; 기대 - S&amp;P Global]]>",
+                "https://news.example/1",
+                "<![CDATA[S&amp;P Global]]>",
+                "Wed, 05 Nov 2026 09:00:00 +0900",
+            ),
+        ])
+        with patch.object(cx, "_http_get", return_value=rss_bytes):
+            res = cx._query_google_news_rss('"삼성전자"', "005930.KS", "삼성전자", "2026-11-05", "KR")
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["title"], '삼성전자 "HBM4 수주" & \'신고가\' 기대')
+        self.assertEqual(res[0]["source"], "S&P Global")
+
+    def test_spam_and_market_wrap_filtering(self) -> None:
+        rss_bytes = self._build_rss([
+            ("삼성전자, 씽크풀 AI 매매신호 포착 - 씽크풀", "https://n/1", "씽크풀", "Wed, 05 Nov 2026 09:00:00 +0900"),
+            ("[라씨로] 삼성전자 매수 타이밍 및 대응전략", "https://n/2", "라씨로", "Wed, 05 Nov 2026 09:00:00 +0900"),
+            ("삼성전자 물량 모아둘 시기?", "https://n/3", "이데일리", "Wed, 05 Nov 2026 09:00:00 +0900"),
+            ("[이 시각 시황] 양대 지수 동반 상승 마감", "https://n/4", "연합뉴스", "Wed, 05 Nov 2026 09:00:00 +0900"),
+            ("[마감시황] 삼성전자 급등에 코스피 2600 회복", "https://n/5", "한국경제", "Wed, 05 Nov 2026 09:00:00 +0900"),
+        ])
+        with patch.object(cx, "_http_get", return_value=rss_bytes):
+            res = cx._query_google_news_rss('"삼성전자"', "005930.KS", "삼성전자", "2026-11-05", "KR")
+        self.assertEqual([r["link"] for r in res], ["https://n/5"])
+
+    def test_scoring_cutoff_sector_keywords_and_cap_4(self) -> None:
+        # Subject: 코리아써키트 (sector keywords include 반도체, HBM, 기판, PCB, 소캠)
+        rss_bytes = self._build_rss([
+            # Generic market only (-5) -> dropped (< 2)
+            ("코스피 외국인·기관 순매수에 강세 마감", "https://k/drop1", "연합뉴스", "Wed, 05 Nov 2026 09:00:00 +0900"),
+            # Unrelated (0) -> dropped (< 2)
+            ("오늘의 날씨와 환율 동향 안내", "https://k/drop2", "뉴시스", "Wed, 05 Nov 2026 09:00:00 +0900"),
+            # Sector keyword only (+2) -> kept
+            ("PCB 및 소캠 수요 확대 전망", "https://k/sec", "매일경제", "Wed, 05 Nov 2026 09:00:00 +0900"),
+            # Subject only (+5)
+            ("코리아써키트 신제품 양산 개시", "https://k/sub", "한국경제", "Wed, 05 Nov 2026 09:00:00 +0900"),
+            # Subject + catalyst (+8)
+            ("코리아써키트, 글로벌 AI 가속기 수주 및 실적 개선", "https://k/top1", "서울경제", "Wed, 05 Nov 2026 09:00:00 +0900"),
+            # Subject + catalyst + sector (+10)
+            ("코리아써키트, 반도체 PCB 기판 공급 계약 체결", "https://k/top0", "연합뉴스", "Wed, 05 Nov 2026 09:00:00 +0900"),
+            # Another subject + catalyst (+8) -> 5th valid item, capped at 4
+            ("코리아써키트 목표가 상향 리포트 발간", "https://k/top2", "이데일리", "Wed, 05 Nov 2026 09:00:00 +0900"),
+        ])
+        with patch.object(cx, "_http_get", return_value=rss_bytes):
+            res = cx._query_google_news_rss('"코리아써키트"', "007810.KS", "코리아써키트", "2026-11-05", "KR")
+        self.assertEqual(len(res), 4)
+        self.assertEqual(
+            [r["link"] for r in res],
+            ["https://k/top0", "https://k/top1", "https://k/top2", "https://k/sub"],
+        )
+
+        # When only 1 qualifying item exists, returns 1 (no padding with irrelevant news)
+        sparse_rss = self._build_rss([
+            ("코스피 마감 시황 요약", "https://k/s1", "연합뉴스", "Wed, 05 Nov 2026 09:00:00 +0900"),
+            ("코리아써키트 PCB 수주 확대", "https://k/s2", "한국경제", "Wed, 05 Nov 2026 09:00:00 +0900"),
+        ])
+        with patch.object(cx, "_http_get", return_value=sparse_rss):
+            sparse = cx._query_google_news_rss('"코리아써키트"', "007810.KS", "코리아써키트", "2026-11-05", "KR")
+        self.assertEqual([r["link"] for r in sparse], ["https://k/s2"])
+
+    def test_similarity_dedup_keeps_higher_scored_article(self) -> None:
+        rss_bytes = self._build_rss([
+            # Lower score (+5): no catalyst word
+            ("삼성전자 차세대 메모리 투자 발표", "https://d/low", "뉴시스", "Wed, 05 Nov 2026 09:00:00 +0900"),
+            # Higher score (+8): shares >= 60% words + includes catalyst word '공시'
+            ("삼성전자 차세대 메모리 투자 공시 발표", "https://d/high", "연합뉴스", "Wed, 05 Nov 2026 09:00:00 +0900"),
+            # Distinct topic (+5) -> kept
+            ("삼성전자 임원 인사 단행", "https://d/other", "한국경제", "Wed, 05 Nov 2026 09:00:00 +0900"),
+        ])
+        with patch.object(cx, "_http_get", return_value=rss_bytes):
+            res = cx._query_google_news_rss('"삼성전자"', "005930.KS", "삼성전자", "2026-11-05", "KR")
+        self.assertEqual([r["link"] for r in res], ["https://d/high", "https://d/other"])
+
+    def test_fetch_google_news_uses_intitle_and_fallback_query(self) -> None:
+        seen_queries: list[str] = []
+        rss_first = self._build_rss([
+            ("삼성전자 영업이익 급등", "https://q/1", "연합뉴스", "Wed, 05 Nov 2026 09:00:00 +0900"),
+        ])
+        rss_second = self._build_rss([
+            ("삼성전자 HBM 계약 체결", "https://q/2", "한국경제", "Wed, 05 Nov 2026 09:00:00 +0900"),
+        ])
+
+        def fake_http_get(url: str, **_kwargs) -> bytes:
+            qs = cx.urllib.parse.parse_qs(cx.urllib.parse.urlparse(url).query)
+            q = qs["q"][0]
+            seen_queries.append(q)
+            return rss_first if len(seen_queries) == 1 else rss_second
+
+        with patch.object(cx, "fetch_naver_stock_news", return_value=[]), \
+             patch.object(cx, "news_subject", return_value="삼성전자"), \
+             patch.object(cx, "_http_get", side_effect=fake_http_get):
+            res = cx.fetch_google_news("005930.KS", "2026-11-05")
+
+        self.assertEqual(len(seen_queries), 2)
+        self.assertTrue(seen_queries[0].startswith('intitle:"삼성전자"'))
+        self.assertIn('"삼성전자"', seen_queries[1])
+        # q/2 scores 10 (subject +5, catalyst +3, HBM sector +2) > q/1 score 8
+        self.assertEqual([r["link"] for r in res], ["https://q/2", "https://q/1"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

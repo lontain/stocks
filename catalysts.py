@@ -1,6 +1,7 @@
 # catalysts.py (기존 파일 전체를 아래 코드로 교체해도 호환됩니다)
 from __future__ import annotations
 
+import html
 import json
 import re
 import threading
@@ -28,7 +29,10 @@ NEWS_LOCALE_KR = {"hl": "ko", "gl": "KR", "ceid": "KR:ko"}
 
 CACHE_TTL_SECONDS = 600
 HTTP_TIMEOUT = 15
-MAX_HEADLINES = 5
+MAX_HEADLINES = 4
+RSS_CANDIDATE_LIMIT = 20
+MIN_RELEVANCE_SCORE = 2
+SIMILARITY_OVERLAP_THRESHOLD = 0.6
 MAX_REDDIT = 5
 MAX_RATINGS = 6
 NAVER_MAX_PAGES = 6  # 50건 x 6페이지 = 최근 300건 내 우선 매칭 후 Google 폴백
@@ -47,6 +51,23 @@ _SELF_EVENT_TERMS = (
     "주가", "급등", "급락", "상승", "하락", "강세", "약세", "특징주",
     "자사주", "소각", "공시", "유상증자", "금감원", "제재", "인수", "합병",
     "스페이스x", "청약", "실적발표", "영업이익", "상장",
+)
+_SPAM_NOISE_TERMS = (
+    "씽크풀", "라씨로", "ai 매매", "ai매매", "대응전략",
+    "매수 타이밍", "매수타이밍", "물량 모아둘",
+)
+_MARKET_WRAP_NOISE_TERMS = (
+    "[이 시각 시황]", "[마감시황]", "[개장시황]", "양대 지수", "양대지수",
+)
+_CATALYST_KEYWORDS = (
+    "특징주", "실적", "영업이익", "수주", "계약", "공시", "목표가", "리포트",
+    "상한가", "하한가", "급등", "급락", "신고가", "인수", "유상증자", "자사주",
+    "earnings", "guidance", "upgrade", "downgrade", "beats", "misses",
+    "fda", "contract", "surges", "plunges", "plummets",
+)
+_MARKET_GENERIC_KEYWORDS = (
+    "코스피", "코스닥", "외국인", "기관", "시황", "마감", "장중", "증시",
+    "지수", "kospi", "kosdaq",
 )
 _MAJOR_KR_SOURCES = {
     "연합뉴스", "한국경제", "매일경제", "서울경제", "이데일리", "파이낸셜뉴스",
@@ -90,17 +111,73 @@ def _subject_aliases(subject: str) -> list[str]:
     return list(dict.fromkeys(aliases))
 
 
-def _is_noise_headline(title: str, subject: str, market: str) -> bool:
-    """타사 리포트 인용('미래에셋증 "삼성전자 목표가..."') 등 노이즈 제거."""
+def _clean_text(text: str) -> str:
+    """Decode HTML entities (e.g. ``&quot;``, ``&amp;``, ``&#39;``) and normalise whitespace."""
+    return re.sub(r"\s+", " ", html.unescape(str(text or ""))).strip()
+
+
+def _contains_keyword(text_lower: str, kw: str) -> bool:
+    """Match ASCII words with word boundaries and Korean/phrase terms by substring."""
+    k = kw.lower()
+    if re.fullmatch(r"[a-z0-9]+", k):
+        return re.search(rf"\b{re.escape(k)}\b", text_lower) is not None
+    return k in text_lower
+
+
+def _title_mentions_subject(title: str, ticker: str, subject: str) -> bool:
+    """Return True if ``title`` directly mentions ``subject``, an alias, or ``ticker``."""
+    title_lower = _clean_text(title).lower()
+    if not title_lower:
+        return False
+
+    for alias in _subject_aliases(subject):
+        a = alias.strip()
+        if not a:
+            continue
+        if re.fullmatch(r"[A-Za-z0-9]+", a) and len(a) <= 5:
+            if re.search(rf"\b{re.escape(a.lower())}\b", title_lower):
+                return True
+        elif a.lower() in title_lower:
+            return True
+
+    base_ticker = (ticker or "").strip().upper().split(".", 1)[0]
+    if base_ticker:
+        if base_ticker.isdigit() and len(base_ticker) == 6:
+            if base_ticker in title_lower:
+                return True
+        elif re.fullmatch(r"[A-Za-z0-9]+", base_ticker):
+            if re.search(rf"\b{re.escape(base_ticker.lower())}\b", title_lower):
+                return True
+        elif base_ticker.lower() in title_lower:
+            return True
+    return False
+
+
+def _is_noise_headline(title: str, subject: str, market: str,
+                       source: str = "", ticker: str = "") -> bool:
+    """자동 생성/스팸/일반 시황 및 타사 리포트 인용 노이즈 제거."""
+    t = _clean_text(title)
+    t_lower = t.lower()
+    src_lower = _clean_text(source).lower()
+
+    # 0A) 씽크풀/라씨로 등 자동 생성 매매 스팸 기사 무조건 차단
+    if any(term in src_lower or term in t_lower for term in _SPAM_NOISE_TERMS):
+        return True
+
+    # 0B) 일반 시황([이 시각 시황], [마감시황], 양대 지수 등)은
+    #     제목에 종목명이 직접 포함된 정상 기사만 예외적으로 유지
+    if any(term in src_lower or term in t_lower for term in _MARKET_WRAP_NOISE_TERMS):
+        if not _title_mentions_subject(t, ticker, subject):
+            return True
+
     if market != "KR":
         return False
-    t = title.strip()
     aliases = _subject_aliases(subject)
     stem = aliases[-1] if len(aliases) > 1 else subject
 
     # 1) "미래에셋증 'OOO 목표가...'" 형태 (증권사 본인이 타사 리포트를 낸 기사)
     quote_prefix_re = re.compile(
-        rf"^(?:\[[^\]]+\]\s*)?{re.escape(stem)}(?:증권|투자증권|증|금융|생명)?\s*[\"'“‘\[]"
+        rf"^(?:\[[^\]]+\]\s*)?{re.escape(stem)}(?:증권|투자증권|증|금융|생명)\s*[\"'“‘\[]"
     )
     if quote_prefix_re.match(t):
         return True
@@ -115,6 +192,7 @@ def _is_noise_headline(title: str, subject: str, market: str) -> bool:
     if has_report:
         self_target = any(
             re.search(rf"{re.escape(a)}\s*(?:주가|실적|공시|자사주|배당|상승|하락|급등|급락)", t)
+            or re.search(rf"{re.escape(a)}[\s,]*(?:목표가|목표주가|투자의견|리포트)", t)
             or re.search(rf"\"{re.escape(a)}.*(?:목표가|투자의견)", t)
             or re.search(rf"{re.escape(a)}\s*,.*(?:목표가\s*(?:상향|하향)|투자의견)", t)
             for a in aliases
@@ -129,23 +207,104 @@ def _is_noise_headline(title: str, subject: str, market: str) -> bool:
     return False
 
 
-def _headline_score(item: dict, subject: str, spike_date: str, market: str) -> tuple:
-    """높은 점수 순으로 정렬하기 위한 키 (제목 일치 > 날짜 근접 > 주요 경제지)."""
+def _relevance_score(title: str, ticker: str, subject: str, market: str) -> int:
+    """종목 관련도·촉매 키워드·업종 키워드 기반 정수 점수 계산."""
+    title_lower = _clean_text(title).lower()
+    score = 0
+
+    subject_hit = _title_mentions_subject(title, ticker, subject)
+    if subject_hit:
+        score += 5
+
+    if any(_contains_keyword(title_lower, kw) for kw in _CATALYST_KEYWORDS):
+        score += 3
+
+    sector_keywords = _KR_STOCK_THEME_KEYWORDS.get(subject, ())
+    sector_hit = any(_contains_keyword(title_lower, kw) for kw in sector_keywords)
+    if sector_hit:
+        score += 2
+
+    if not subject_hit and not sector_hit and any(
+        _contains_keyword(title_lower, kw) for kw in _MARKET_GENERIC_KEYWORDS
+    ):
+        score -= 5
+
+    return score
+
+
+def _title_core_words(title: str) -> set[str]:
+    """유사 기사 중복 판별용 핵심 토큰 집합."""
+    tokens = re.findall(r"[0-9A-Za-z가-힣]+", _clean_text(title).lower())
+    core = {tok for tok in tokens if len(tok) >= 2}
+    return core or set(tokens)
+
+
+def _is_similar_title(words_a: set[str], words_b: set[str],
+                      threshold: float = SIMILARITY_OVERLAP_THRESHOLD) -> bool:
+    """두 제목의 핵심 단어 중첩 비율이 ``threshold`` 이상이면 True."""
+    if not words_a or not words_b:
+        return False
+    overlap = len(words_a & words_b) / min(len(words_a), len(words_b))
+    return overlap >= threshold
+
+
+def _date_diff_days(pub_date: str | None, spike_date: str) -> int:
+    if not pub_date:
+        return 5
+    try:
+        return abs((datetime.strptime(pub_date, "%Y-%m-%d")
+                    - datetime.strptime(spike_date, "%Y-%m-%d")).days)
+    except ValueError:
+        return 9
+
+
+def _headline_score(item: dict, subject: str, spike_date: str, market: str,
+                    ticker: str = "") -> tuple:
+    """높은 점수 순으로 정렬하기 위한 키 (관련도 점수 > 날짜 근접 > 주요 경제지)."""
     title = item.get("title") or ""
-    aliases = _subject_aliases(subject)
-    in_title = 1 if any(a.lower() in title.lower() for a in aliases) else 0
-    has_event = 1 if (market == "KR" and any(k in title.lower() for k in _SELF_EVENT_TERMS)) else 0
-    major = 1 if item.get("source") in _MAJOR_KR_SOURCES else 0
-    pub_date = item.get("_date")
-    if pub_date:
-        try:
-            diff = abs((datetime.strptime(pub_date, "%Y-%m-%d")
-                        - datetime.strptime(spike_date, "%Y-%m-%d")).days)
-        except ValueError:
-            diff = 9
-    else:
-        diff = 5
-    return (in_title, has_event, -diff, major)
+    score = _relevance_score(title, ticker, subject, market)
+    major = 1 if _clean_text(item.get("source") or "") in _MAJOR_KR_SOURCES else 0
+    diff = _date_diff_days(item.get("_date"), spike_date)
+    return (score, -diff, major)
+
+
+def _filter_and_rank_headlines(items: list[dict], ticker: str, subject: str,
+                               spike_date: str, market: str,
+                               limit: int = MAX_HEADLINES) -> list[dict]:
+    """노이즈 제거 + 관련도 점수 커트라인 + 정렬 + 유사 기사 중복 제거."""
+    scored: list[tuple[tuple, dict]] = []
+    for item in items:
+        title = _clean_text(item.get("title") or "")
+        source = _clean_text(item.get("source") or "")
+        if not title or _is_noise_headline(title, subject, market, source=source, ticker=ticker):
+            continue
+        score = _relevance_score(title, ticker, subject, market)
+        if score < MIN_RELEVANCE_SCORE:
+            continue
+        cleaned = {**item, "title": title, "source": source}
+        major = 1 if source in _MAJOR_KR_SOURCES else 0
+        diff = _date_diff_days(cleaned.get("_date"), spike_date)
+        scored.append(((score, -diff, major), cleaned))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+
+    out: list[dict] = []
+    seen_exact: set[str] = set()
+    kept_word_sets: list[set[str]] = []
+    for _key_tuple, cleaned in scored:
+        title = cleaned["title"]
+        tkey = _norm_title_key(title)
+        if tkey in seen_exact:
+            continue
+        words = _title_core_words(title)
+        if any(_is_similar_title(words, prev) for prev in kept_word_sets):
+            continue
+        seen_exact.add(tkey)
+        kept_word_sets.append(words)
+        out.append(cleaned)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _norm_title_key(title: str) -> str:
@@ -216,8 +375,9 @@ def fetch_naver_stock_news(ticker: str, spike_date: str,
             if not (lo_date <= art_date <= hi_date):
                 continue
 
-            title = re.sub(r"<[^>]+>", "", str(it.get("title") or "")).strip()
-            if not title or _is_noise_headline(title, subject, "KR"):
+            title = _clean_text(re.sub(r"<[^>]+>", "", str(it.get("title") or "")))
+            source = _clean_text(str(it.get("officeName") or ""))
+            if not title or _is_noise_headline(title, subject, "KR", source=source, ticker=ticker):
                 continue
 
             tkey = _norm_title_key(title)
@@ -232,7 +392,7 @@ def fetch_naver_stock_news(ticker: str, spike_date: str,
             out.append({
                 "title": title,
                 "link": link,
-                "source": str(it.get("officeName") or "").strip(),
+                "source": source,
                 "published": dt_raw,
                 "_date": art_date,
             })
@@ -240,9 +400,9 @@ def fetch_naver_stock_news(ticker: str, spike_date: str,
         if oldest_on_page and oldest_on_page < lo_date:
             break
 
-    out.sort(key=lambda x: _headline_score(x, subject, spike_date, "KR"),
-             reverse=True)
-    return out
+    return _filter_and_rank_headlines(
+        out, ticker, subject, spike_date, "KR", limit=RSS_CANDIDATE_LIMIT
+    )
 
 
 # ── Source 1B: Google News RSS (US primary / KR fallback) ────────────────────
@@ -254,23 +414,20 @@ def _query_google_news_rss(query: str, ticker: str, subject: str,
     raw = _http_get(url, accept="application/rss+xml, application/xml", lang=lang)
     root = ET.fromstring(raw)
 
-    out = []
-    for item in root.findall(".//item")[:20]:
-        title = (item.findtext("title") or "").strip()
+    raw_items = []
+    for item in root.findall(".//item")[:RSS_CANDIDATE_LIMIT]:
+        title = _clean_text(item.findtext("title") or "")
         link = (item.findtext("link") or "").strip()
         pub = (item.findtext("pubDate") or "").strip()
         src_el = item.find("source")
-        source = (src_el.text.strip() if src_el is not None and src_el.text else "")
+        source = _clean_text(src_el.text if src_el is not None and src_el.text else "")
 
         if not title:
             continue
         if source and title.endswith(f" - {source}"):
-            title = title[:-len(f" - {source}")]
+            title = title[:-len(f" - {source}")].strip()
 
-        if _is_noise_headline(title, subject, market):
-            continue
-
-        out.append({
+        raw_items.append({
             "title": title,
             "link": link,
             "source": source,
@@ -278,9 +435,9 @@ def _query_google_news_rss(query: str, ticker: str, subject: str,
             "_date": _parse_pub_date_iso(pub),
         })
 
-    out.sort(key=lambda x: _headline_score(x, subject, spike_date, market),
-             reverse=True)
-    return out
+    return _filter_and_rank_headlines(
+        raw_items, ticker, subject, spike_date, market, limit=MAX_HEADLINES
+    )
 
 
 def _news_locale(ticker: str) -> dict:
@@ -290,59 +447,61 @@ def _news_locale(ticker: str) -> dict:
 
 def fetch_google_news(ticker: str, spike_date: str,
                       window: int = 2) -> list[dict]:
-    """시장별 맞춤 쿼리 + 2단계 완화 폴백으로 원인 기사를 수집."""
+    """종목명 정확 매칭 쿼리 + 점수/중복/스팸 필터링으로 원인 기사(최대 4건) 수집."""
     ticker = ticker.strip().upper()
     market = sd.market_of(ticker)
     subject = news_subject(ticker)
     d = datetime.strptime(spike_date, "%Y-%m-%d")
 
-    collected: list[dict] = []
-    seen_keys: set[str] = set()
+    candidates: list[dict] = []
 
-    def _merge(items: list[dict]) -> None:
-        for it in items:
-            k = _norm_title_key(it["title"])
-            if k in seen_keys:
-                continue
-            seen_keys.add(k)
-            collected.append(it)
-
-    # 1) 한국 종목은 네이버 종목 뉴스 우선 시도 (실패해도 Google RSS로 폴백)
+    # 1) 한국 종목은 네이버 종목 뉴스 우선 시도 (충분하면 Google RSS 생략)
     if market == "KR":
         try:
-            _merge(fetch_naver_stock_news(ticker, spike_date, window=1))
+            candidates.extend(fetch_naver_stock_news(ticker, spike_date, window=1))
         except Exception:
             pass
-        if len(collected) >= MAX_HEADLINES:
-            return collected[:MAX_HEADLINES]
+        ranked = _filter_and_rank_headlines(
+            candidates, ticker, subject, spike_date, market, limit=MAX_HEADLINES
+        )
+        if len(ranked) >= MAX_HEADLINES:
+            return ranked
 
     after = (d - timedelta(days=1)).strftime("%Y-%m-%d")
     before = (d + timedelta(days=window)).strftime("%Y-%m-%d")
 
     if market == "KR":
-        # 한국어 주가/재료 키워드 사용 (기존 영단어 AND 버그 수정)
-        q1 = (
-            f'"{subject}" '
-            f'(주가 OR 급등 OR 급락 OR 상승 OR 하락 OR 특징주 OR 실적 OR 공시 OR 배당 OR 자사주 OR 수주) '
-            f'after:{after} before:{before}'
-        )
+        q1 = f'intitle:"{subject}" after:{after} before:{before}'
     else:
         q1 = (
-            f'"{subject}" AND '
-            f'(why OR shares OR surge OR drop OR analyst OR upgrade OR downgrade) '
+            f'intitle:"{subject}" '
+            f'(stock OR shares OR earnings OR guidance OR upgrade OR downgrade OR surges OR plunges) '
             f'after:{after} before:{before}'
         )
 
-    _merge(_query_google_news_rss(q1, ticker, subject, spike_date, market))
+    candidates.extend(_query_google_news_rss(q1, ticker, subject, spike_date, market))
+    ranked = _filter_and_rank_headlines(
+        candidates, ticker, subject, spike_date, market, limit=MAX_HEADLINES
+    )
 
-    # 2) 중소형/소부장 종목이 1차 키워드 조건에서 누락되면 완화 쿼리로 2차 폴백
-    if market == "KR" and len(collected) < 2:
+    # 2) 제목 직접 매칭 기사 수가 2건 미만이면 본문 포함 + 촉매 키워드 쿼리로 보완
+    if len(ranked) < 2:
         after2 = (d - timedelta(days=2)).strftime("%Y-%m-%d")
         before2 = (d + timedelta(days=3)).strftime("%Y-%m-%d")
-        q2 = f'"{subject}" after:{after2} before:{before2}'
-        _merge(_query_google_news_rss(q2, ticker, subject, spike_date, market))
+        if market == "KR":
+            q2 = (
+                f'"{subject}" '
+                f'(특징주 OR 실적 OR 영업이익 OR 수주 OR 계약 OR 공시 OR 목표가 OR 급등 OR 급락 OR 주가) '
+                f'after:{after2} before:{before2}'
+            )
+        else:
+            q2 = f'"{subject}" after:{after2} before:{before2}'
+        candidates.extend(_query_google_news_rss(q2, ticker, subject, spike_date, market))
+        ranked = _filter_and_rank_headlines(
+            candidates, ticker, subject, spike_date, market, limit=MAX_HEADLINES
+        )
 
-    return collected[:MAX_HEADLINES]
+    return ranked[:MAX_HEADLINES]
 
 
 # ── Source 2: Reddit (US only) ───────────────────────────────────────────────
@@ -366,16 +525,16 @@ def fetch_reddit(ticker: str, spike_date: str, window: int = 3) -> list[dict]:
     for item in root.findall(".//item"):
         if len(out) >= MAX_REDDIT:
             break
-        title = (item.findtext("title") or "").strip()
+        title = _clean_text(item.findtext("title") or "")
         link = (item.findtext("link") or "").strip()
         pub = (item.findtext("pubDate") or "").strip()
         src_el = item.find("source")
-        source = (src_el.text.strip() if src_el is not None and src_el.text else "Reddit")
+        source = _clean_text(src_el.text if src_el is not None and src_el.text else "Reddit")
 
         if not title or "reddit" not in (link + source).lower():
             continue
         if source and title.endswith(f" - {source}"):
-            title = title[:-len(f" - {source}")]
+            title = title[:-len(f" - {source}")].strip()
         out.append({"title": title, "link": link, "source": source, "published": pub})
 
     return out
@@ -449,7 +608,7 @@ _KR_STOCK_THEME_KEYWORDS: dict[str, tuple[str, ...]] = {
     "SK하이닉스": ("반도체", "HBM", "기판"),
     "HPSP": ("반도체", "HBM", "기판"),
     "브이엠": ("반도체", "HBM", "기판"),
-    "코리아써키트": ("반도체", "HBM", "기판"),
+    "코리아써키트": ("반도체", "HBM", "기판", "PCB", "소캠"),
     "한화에어로스페이스": ("방산", "우주"),
     "현대로템": ("방산", "우주"),
     "HD현대중공업": ("조선",),

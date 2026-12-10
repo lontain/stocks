@@ -156,11 +156,11 @@ tg_items = th.telegram_fallback([block])
 print("   ", tg_items)
 assert tg_items and tg_items[0]["theme"] == "AI(인공지능)"
 assert tg_items[0]["leaders"] == ["코난테크놀로지", "비큐AI"]
-# '[관련 종목]' news posts are used when no ranking block is present.
+# '[관련 종목]' news posts are NOT parsed as themes (returns None).
 news_block = ("지니언스, 3분기 영업이익 253% 증가\nhttps://example.com/x\n"
               "[관련 종목]\n지니언스\n(+16.22% · 30,100원)")
 news_items = th.telegram_fallback([news_block])
-assert news_items and news_items[0]["theme"] == "지니언스"
+assert news_items is None, news_items
 
 print("14) past date older than the recent window (binary-search back walk)")
 old = "2026-10-28"

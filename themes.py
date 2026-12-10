@@ -499,19 +499,52 @@ def summarize_with_gemini(texts: list[str],
 
 
 # ── Telegram raw-text fallback (used when Gemini is unavailable) ─────────────
-# The channel posts two machine-readable blocks we can parse without an LLM:
-#   📊 정규장/애프터마켓 테마·대장주      -> ranked themes + leaders
-#   📰 "<headline>" + [관련 종목] <name> -> per-stock news catalyst
+# Only parse structured theme/sector ranking blocks ('📊 테마·대장주',
+# '주도 테마', etc.). Individual stock/news posts ('[관련 종목]', '[특징주]',
+# 'KRX 상승률 TOP10') are intentionally ignored so stock names never pollute
+# theme lists.
 _THEME_LINE_RE = re.compile(r"^\s*\d+\.\s*(.+?)\s*\|\s*([+-]?\d+(?:\.\d+)?)\s*%")
 _LEADER_LINE_RE = re.compile(r"^\s*-\s*(.+?)\s*\|\s*([+-]?\d+(?:\.\d+)?)\s*%")
-_NEWS_MARKER = "[관련 종목]"
+_THEME_HEADER_MARKERS = (
+    "테마·대장주",
+    "테마 대장주",
+    "테마/대장주",
+    "주도 테마",
+    "주도테마",
+    "섹터·대장주",
+    "섹터 대장주",
+)
+_NON_THEME_MARKERS = (
+    "[관련 종목]",
+    "[특징주]",
+    "상승률 top",
+    "하락률 top",
+    "거래대금 top",
+    "종목 시황",
+)
+
+
+def _is_theme_summary_post(text: str) -> bool:
+    """Return True only when ``text`` is a structured theme/sector summary post."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    full_lower = "\n".join(lines).lower()
+    if any(marker in full_lower for marker in _NON_THEME_MARKERS):
+        return False
+    header = " ".join(lines[:4])
+    if any(marker in header for marker in _THEME_HEADER_MARKERS):
+        return True
+    return "📊" in header and ("테마" in header or "섹터" in header)
 
 
 def _parse_theme_blocks(texts: list[str]) -> list[dict]:
-    """Parse the '📊 테마·대장주' ranking blocks into theme dicts."""
-    out: list[dict] = []
+    """Parse structured '📊 테마·대장주' ranking blocks into theme dicts."""
+    parsed: list[dict] = []
     seen: set[str] = set()
     for text in texts:
+        if not _is_theme_summary_post(text):
+            continue
         current: dict | None = None
         for raw in text.splitlines():
             line = raw.strip()
@@ -519,66 +552,45 @@ def _parse_theme_blocks(texts: list[str]) -> list[dict]:
             if theme_match:
                 name = theme_match.group(1).strip()
                 pct = theme_match.group(2)
-                # Guard against the KRX TOP10 block (numbers w/o '|').
+                # Guard against non-name fragments.
                 if not re.search(r"[가-힣A-Za-z]", name):
                     current = None
                     continue
                 key = _norm(name)
-                if key in seen:
+                if not key or key in seen:
                     current = None
                     continue
                 seen.add(key)
-                current = {"theme": name, "leaders": [],
-                           "reason": f"텔레그램 실시간 테마 · {pct}%"}
-                out.append(current)
+                current = {
+                    "theme": name,
+                    "leaders": [],
+                    "reason": f"텔레그램 실시간 테마 · {pct}%",
+                }
+                parsed.append(current)
                 continue
             leader_match = _LEADER_LINE_RE.match(line)
             if leader_match and current is not None:
                 leader = leader_match.group(1).strip()
                 if leader and len(current["leaders"]) < 3:
                     current["leaders"].append(leader)
-                continue
-    return out[:MAX_THEMES]
 
-
-def _parse_news_themes(texts: list[str]) -> list[dict]:
-    """Parse '[관련 종목]' news posts into per-stock theme dicts."""
-    out: list[dict] = []
-    seen: set[str] = set()
-    for text in texts:
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        if _NEWS_MARKER not in lines:
-            continue
-        idx = lines.index(_NEWS_MARKER)
-        headline = lines[0]
-        # Skip boilerplate/tag-only first lines.
-        if (headline.startswith(("📊", "🚀", "[", "-", "("))
-                or "http" in headline):
-            continue
-        stocks = [ln for ln in lines[idx + 1:]
-                  if not ln.startswith("(") and "http" not in ln]
-        if not stocks:
-            continue
-        stock = stocks[0]
-        key = _norm(stock)
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        out.append({"theme": stock, "leaders": [stock],
-                    "reason": headline[:70]})
-        if len(out) >= MAX_THEMES:
-            break
-    return out
+    # Require at least one leader stock and reject single self-named stock rows.
+    filtered = [
+        item for item in parsed
+        if item["leaders"]
+        and not (
+            len(item["leaders"]) == 1
+            and _norm(item["leaders"][0]) == _norm(item["theme"])
+        )
+    ]
+    return filtered[:MAX_THEMES]
 
 
 def telegram_fallback(texts: list[str]) -> list[dict] | None:
-    """Best-effort theme extraction from raw channel text (no LLM)."""
+    """Extract structured theme summaries from raw channel text (no LLM)."""
     if not texts:
         return None
     items = _parse_theme_blocks(texts)
-    if items:
-        return items
-    items = _parse_news_themes(texts)
     return items or None
 
 
@@ -771,6 +783,49 @@ def available_dates(db_path: Path | str = sd.DB_PATH) -> list[str]:
             "SELECT DISTINCT date FROM daily_themes ORDER BY date DESC"
         ).fetchall()
     return [r["date"] for r in rows]
+
+
+def cleanup_invalid_cached_themes(db_path: Path | str = sd.DB_PATH) -> int:
+    """Delete ``telegram_fallback`` rows corrupted by non-theme/stock-only items."""
+    ensure_table(db_path)
+    to_delete: list[tuple[str, str]] = []
+    with sd.connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT date, session, themes_json FROM daily_themes"
+        ).fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row["themes_json"])
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(payload, dict) or payload.get("source") != "telegram_fallback":
+                continue
+            items = payload.get("themes") or []
+            if not isinstance(items, list):
+                continue
+            corrupted = False
+            for item in items:
+                if not isinstance(item, dict):
+                    corrupted = True
+                    break
+                leaders = item.get("leaders") or []
+                tname = item.get("theme") or ""
+                reason = str(item.get("reason") or "")
+                if (
+                    not leaders
+                    or (len(leaders) == 1 and _norm(leaders[0]) == _norm(tname))
+                    or not reason.startswith("텔레그램 실시간 테마")
+                ):
+                    corrupted = True
+                    break
+            if corrupted:
+                to_delete.append((row["date"], row["session"]))
+        if to_delete:
+            conn.executemany(
+                "DELETE FROM daily_themes WHERE date = ? AND session = ?",
+                to_delete,
+            )
+    return len(to_delete)
 
 
 # ── open <-> close status mapping ────────────────────────────────────────────

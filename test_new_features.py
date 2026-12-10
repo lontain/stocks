@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import requests
 from fastapi.testclient import TestClient
 
 import app as appmod
@@ -776,6 +778,180 @@ class TestCatalystNewsFiltering(unittest.TestCase):
         self.assertIn('"삼성전자"', seen_queries[1])
         # q/2 scores 10 (subject +5, catalyst +3, HBM sector +2) > q/1 score 8
         self.assertEqual([r["link"] for r in res], ["https://q/2", "https://q/1"])
+
+
+class TestGeminiKeyFailover(unittest.TestCase):
+    def setUp(self) -> None:
+        th.reset_gemini_key_state()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.env_path = Path(self._tmp.name) / ".env"
+        self.env_path.write_text("", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        th.reset_gemini_key_state()
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _mock_resp(status_code: int, payload: dict | None = None, text: str = "") -> MagicMock:
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.text = text or json.dumps(payload or {}, ensure_ascii=False)
+        if payload is not None:
+            resp.json.return_value = payload
+        return resp
+
+    @staticmethod
+    def _gemini_ok_payload(theme: str = "AI(인공지능)") -> dict:
+        reply = json.dumps(
+            [{"theme": theme, "leaders": ["삼성전자"], "reason": "수요 확대"}],
+            ensure_ascii=False,
+        )
+        return {"candidates": [{"content": {"parts": [{"text": reply}]}}]}
+
+    def test_api_keys_loading_priority_merge_dedup_and_compat(self) -> None:
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("GEMINI_FREE_API_KEYS", "GEMINI_FREE_API_KEY", "GEMINI_API_KEY")
+        }
+
+        # 1) Multi-key merge + deduplication + priority order (os.environ)
+        with patch.dict(
+            os.environ,
+            {
+                **clean_env,
+                "GEMINI_FREE_API_KEYS": ' key1 , "key2", key1 , \'key3\' ',
+                "GEMINI_FREE_API_KEY": "key2",
+                "GEMINI_API_KEY": "key4",
+            },
+            clear=True,
+        ):
+            self.assertEqual(th.api_keys(self.env_path), ["key1", "key2", "key3", "key4"])
+            self.assertEqual(th.api_key(self.env_path), "key1")
+
+        # 2) Legacy single GEMINI_FREE_API_KEY compatibility
+        with patch.dict(os.environ, {**clean_env, "GEMINI_FREE_API_KEY": "solo_free"}, clear=True):
+            self.assertEqual(th.api_keys(self.env_path), ["solo_free"])
+            self.assertEqual(th.api_key(self.env_path), "solo_free")
+
+        # 3) Legacy single GEMINI_API_KEY compatibility
+        with patch.dict(os.environ, {**clean_env, "GEMINI_API_KEY": "solo_api"}, clear=True):
+            self.assertEqual(th.api_keys(self.env_path), ["solo_api"])
+            self.assertEqual(th.api_key(self.env_path), "solo_api")
+
+        # 4) .env fallback & os.environ override over .env
+        self.env_path.write_text(
+            "GEMINI_FREE_API_KEYS=env_k1,env_k2\n"
+            "GEMINI_FREE_API_KEY=env_free\n"
+            "GEMINI_API_KEY=env_std\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, clean_env, clear=True):
+            self.assertEqual(
+                th.api_keys(self.env_path),
+                ["env_k1", "env_k2", "env_free", "env_std"],
+            )
+        with patch.dict(os.environ, {**clean_env, "GEMINI_FREE_API_KEYS": "os_k1"}, clear=True):
+            self.assertEqual(
+                th.api_keys(self.env_path),
+                ["os_k1", "env_free", "env_std"],
+            )
+
+        # 5) Empty env and empty .env -> [] / None
+        self.env_path.write_text("", encoding="utf-8")
+        with patch.dict(os.environ, clean_env, clear=True):
+            self.assertEqual(th.api_keys(self.env_path), [])
+            self.assertIsNone(th.api_key(self.env_path))
+
+    def test_failover_on_429_with_10min_cooldown_and_recovery(self) -> None:
+        clock = {"now": 1000.0}
+        seen_keys: list[str] = []
+
+        def fake_post(_url: str, headers: dict, **_kwargs) -> MagicMock:
+            key = headers["x-goog-api-key"]
+            seen_keys.append(key)
+            if key == "key-11111111" and clock["now"] < 1600.0:
+                return self._mock_resp(429, text="quota exceeded")
+            return self._mock_resp(200, payload=self._gemini_ok_payload("반도체"))
+
+        with patch.object(th, "api_keys", return_value=["key-11111111", "key-22222222"]), \
+             patch.object(th.time, "monotonic", side_effect=lambda: clock["now"]), \
+             patch.object(th.requests, "post", side_effect=fake_post):
+            # Call 1: key 1 hits 429 -> immediately fails over to key 2
+            res1 = th.summarize_with_gemini(["메시지"], "open")
+            self.assertEqual(res1[0]["theme"], "반도체")
+            self.assertEqual(seen_keys, ["key-11111111", "key-22222222"])
+
+            # Call 2 within 10-minute cooldown (t + 300s): key 1 is skipped
+            seen_keys.clear()
+            clock["now"] = 1300.0
+            res2 = th.summarize_with_gemini(["메시지"], "open")
+            self.assertEqual(res2[0]["theme"], "반도체")
+            self.assertEqual(seen_keys, ["key-22222222"])
+
+            # Call 3 after 10-minute cooldown expires (t + 601s): key 1 is retried
+            seen_keys.clear()
+            clock["now"] = 1601.0
+            res3 = th.summarize_with_gemini(["메시지"], "open")
+            self.assertEqual(res3[0]["theme"], "반도체")
+            self.assertEqual(seen_keys, ["key-11111111"])
+
+    def test_failover_on_403_disables_key_until_reset(self) -> None:
+        clock = {"now": 1000.0}
+        seen_keys: list[str] = []
+
+        def fake_post(_url: str, headers: dict, **_kwargs) -> MagicMock:
+            key = headers["x-goog-api-key"]
+            seen_keys.append(key)
+            if key == "key-403-aaaa":
+                return self._mock_resp(403, text="free tier unsupported")
+            return self._mock_resp(200, payload=self._gemini_ok_payload("방산"))
+
+        with patch.object(th, "api_keys", return_value=["key-403-aaaa", "key-22222222"]), \
+             patch.object(th.time, "monotonic", side_effect=lambda: clock["now"]), \
+             patch.object(th.requests, "post", side_effect=fake_post):
+            res1 = th.summarize_with_gemini(["메시지"], "close")
+            self.assertEqual(res1[0]["theme"], "방산")
+            self.assertEqual(seen_keys, ["key-403-aaaa", "key-22222222"])
+
+            # Even far in the future, 403-disabled key stays disabled for process lifetime
+            seen_keys.clear()
+            clock["now"] = 99999.0
+            res2 = th.summarize_with_gemini(["메시지"], "close")
+            self.assertEqual(res2[0]["theme"], "방산")
+            self.assertEqual(seen_keys, ["key-22222222"])
+
+    def test_failover_on_5xx_timeout_and_all_failed_returns_none(self) -> None:
+        seen_keys: list[str] = []
+
+        def fake_post(_url: str, headers: dict, **_kwargs) -> MagicMock:
+            key = headers["x-goog-api-key"]
+            seen_keys.append(key)
+            if key == "key-503-aaaa":
+                return self._mock_resp(503, text="service unavailable")
+            if key == "key-timeout-b":
+                raise requests.Timeout("timed out")
+            if key == "key-ok-cccccc":
+                return self._mock_resp(200, payload=self._gemini_ok_payload("로봇"))
+            return self._mock_resp(500, text="internal error")
+
+        with patch.object(th, "api_keys", return_value=["key-503-aaaa", "key-timeout-b", "key-ok-cccccc"]), \
+             patch.object(th.requests, "post", side_effect=fake_post):
+            res = th.summarize_with_gemini(["메시지"], "open")
+            self.assertEqual(res[0]["theme"], "로봇")
+            self.assertEqual(seen_keys, ["key-503-aaaa", "key-timeout-b", "key-ok-cccccc"])
+
+        # All keys fail -> returns None so caller falls back cleanly
+        seen_keys.clear()
+        with patch.object(th, "api_keys", return_value=["key-503-aaaa", "key-timeout-b"]), \
+             patch.object(th.requests, "post", side_effect=fake_post):
+            self.assertIsNone(th.summarize_with_gemini(["메시지"], "open"))
+            self.assertEqual(seen_keys, ["key-503-aaaa", "key-timeout-b"])
+
+        # No keys configured -> returns None without calling requests.post
+        with patch.object(th, "api_keys", return_value=[]), \
+             patch.object(th.requests, "post") as mock_post:
+            self.assertIsNone(th.summarize_with_gemini(["메시지"], "open"))
+            mock_post.assert_not_called()
 
 
 if __name__ == "__main__":

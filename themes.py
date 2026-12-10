@@ -38,6 +38,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -59,6 +60,7 @@ TELEGRAM_URL = f"https://t.me/s/{TELEGRAM_CHANNEL}"
 GEMINI_MODEL = "gemini-3.1-flash-lite"
 GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               f"{GEMINI_MODEL}:generateContent")
+GEMINI_429_COOLDOWN_SECONDS = 600
 
 NAVER_THEME_URL = "https://finance.naver.com/sise/theme.naver"
 NAVER_THEME_API = "https://m.stock.naver.com/api/stocks/theme"
@@ -114,12 +116,50 @@ def load_env(path: Path | str = ENV_PATH) -> dict[str, str]:
     return env
 
 
-def api_key() -> str | None:
-    """Return the free Gemini API key (``os.environ`` first, then ``.env``)."""
-    key = os.environ.get("GEMINI_FREE_API_KEY")
-    if key:
-        return key.strip()
-    return load_env().get("GEMINI_FREE_API_KEY") or None
+_GEMINI_ENV_VARS = (
+    "GEMINI_FREE_API_KEYS",
+    "GEMINI_FREE_API_KEY",
+    "GEMINI_API_KEY",
+)
+
+
+def _split_keys(raw: str | None) -> list[str]:
+    """Split a comma-separated key string into cleaned non-empty tokens."""
+    if not raw:
+        return []
+    out: list[str] = []
+    for part in raw.split(","):
+        token = part.strip().strip('"').strip("'").strip()
+        if token:
+            out.append(token)
+    return out
+
+
+def api_keys(path: Path | str = ENV_PATH) -> list[str]:
+    """Return deduplicated Gemini API keys in priority order.
+
+    Reads ``GEMINI_FREE_API_KEYS`` (comma-separated), ``GEMINI_FREE_API_KEY``,
+    and ``GEMINI_API_KEY``, preferring ``os.environ`` over ``.env`` for each
+    variable.
+    """
+    env_file = load_env(path)
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for var in _GEMINI_ENV_VARS:
+        raw = os.environ.get(var)
+        if not raw or not raw.strip():
+            raw = env_file.get(var)
+        for token in _split_keys(raw):
+            if token not in seen:
+                seen.add(token)
+                ordered.append(token)
+    return ordered
+
+
+def api_key(path: Path | str = ENV_PATH) -> str | None:
+    """Return the primary Gemini API key (``os.environ`` first, then ``.env``)."""
+    keys = api_keys(path)
+    return keys[0] if keys else None
 
 
 # ── Telegram channel collection ──────────────────────────────────────────────
@@ -448,15 +488,62 @@ def parse_themes_json(raw: str | None) -> list[dict] | None:
     return out[:MAX_THEMES] or None
 
 
+_GEMINI_KEY_LOCK = threading.Lock()
+_GEMINI_DISABLED_KEYS: set[str] = set()
+_GEMINI_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def reset_gemini_key_state() -> None:
+    """Clear in-memory disabled and cooldown state for all Gemini API keys."""
+    with _GEMINI_KEY_LOCK:
+        _GEMINI_DISABLED_KEYS.clear()
+        _GEMINI_COOLDOWN_UNTIL.clear()
+
+
+def _mask_key(key: str) -> str:
+    """Return a masked representation of an API key for safe logging."""
+    return f"{key[:4]}...{key[-4:]}" if len(key) > 8 else "***"
+
+
+def _is_key_available(key: str) -> bool:
+    """Return True if ``key`` is neither permanently disabled nor cooling down."""
+    with _GEMINI_KEY_LOCK:
+        if key in _GEMINI_DISABLED_KEYS:
+            return False
+        until = _GEMINI_COOLDOWN_UNTIL.get(key)
+        if until is not None:
+            if time.monotonic() < until:
+                return False
+            _GEMINI_COOLDOWN_UNTIL.pop(key, None)
+        return True
+
+
+def _disable_key(key: str) -> None:
+    """Permanently disable ``key`` for the remainder of the process."""
+    with _GEMINI_KEY_LOCK:
+        _GEMINI_DISABLED_KEYS.add(key)
+        _GEMINI_COOLDOWN_UNTIL.pop(key, None)
+
+
+def _cooldown_key(key: str,
+                  seconds: float = GEMINI_429_COOLDOWN_SECONDS) -> None:
+    """Put ``key`` into an in-memory cooldown for ``seconds`` seconds."""
+    with _GEMINI_KEY_LOCK:
+        _GEMINI_COOLDOWN_UNTIL[key] = time.monotonic() + seconds
+
+
 def summarize_with_gemini(texts: list[str],
                           session: str) -> list[dict] | None:
     """Summarise one session's raw texts via the free Gemini REST endpoint.
 
-    Returns a list of theme dicts, or ``None`` on any failure (missing key,
-    quota, network, bad JSON) so the caller can fall back to Naver themes.
+    Tries each configured API key in order with failover on HTTP 403/429/5xx
+    and network/timeout errors. Returns a list of theme dicts, or ``None`` if
+    no key succeeds so the caller can fall back to the raw parser / Naver.
     """
-    key = api_key()
-    if not key or not texts:
+    if not texts:
+        return None
+    keys = api_keys()
+    if not keys:
         return None
 
     prompt = (f"{GEMINI_SYSTEM_PROMPT}\n\n"
@@ -470,32 +557,53 @@ def summarize_with_gemini(texts: list[str],
             "temperature": 0.2,
         },
     }
-    try:
-        resp = requests.post(
-            GEMINI_URL,
-            headers={"x-goog-api-key": key,
-                     "Content-Type": "application/json"},
-            json=body,
-            timeout=HTTP_TIMEOUT,
-        )
-    except Exception as exc:  # noqa: BLE001 - fall back on any transport error
-        print(f"[themes] gemini request failed: {exc}")
-        return None
 
-    if resp.status_code != 200:
-        # 403 (tier) / 429 (quota) / other -> silent fallback.
-        print(f"[themes] gemini HTTP {resp.status_code}: "
-              f"{resp.text[:160]}")
-        return None
+    for idx, key in enumerate(keys, start=1):
+        if not _is_key_available(key):
+            continue
+        masked = _mask_key(key)
+        try:
+            resp = requests.post(
+                GEMINI_URL,
+                headers={"x-goog-api-key": key,
+                         "Content-Type": "application/json"},
+                json=body,
+                timeout=HTTP_TIMEOUT,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail over on transport/timeout errors
+            print(f"[themes] gemini key #{idx} ({masked}) request failed: {exc}")
+            continue
 
-    try:
-        data = resp.json()
-        parts = data["candidates"][0]["content"]["parts"]
-        raw = "".join(p.get("text", "") for p in parts)
-    except (KeyError, IndexError, ValueError, TypeError) as exc:
-        print(f"[themes] gemini response parse failed: {exc}")
-        return None
-    return parse_themes_json(raw)
+        status = resp.status_code
+        if status == 403:
+            _disable_key(key)
+            print(f"[themes] gemini key #{idx} ({masked}) disabled on HTTP 403: "
+                  f"{resp.text[:160]}")
+            continue
+        if status == 429:
+            _cooldown_key(key)
+            print(f"[themes] gemini key #{idx} ({masked}) cooling down "
+                  f"{GEMINI_429_COOLDOWN_SECONDS}s on HTTP 429: {resp.text[:160]}")
+            continue
+        if status >= 500:
+            print(f"[themes] gemini key #{idx} ({masked}) HTTP {status}, "
+                  f"trying next key: {resp.text[:160]}")
+            continue
+        if status != 200:
+            print(f"[themes] gemini key #{idx} ({masked}) HTTP {status}: "
+                  f"{resp.text[:160]}")
+            return None
+
+        try:
+            data = resp.json()
+            parts = data["candidates"][0]["content"]["parts"]
+            raw = "".join(p.get("text", "") for p in parts)
+        except (KeyError, IndexError, ValueError, TypeError) as exc:
+            print(f"[themes] gemini response parse failed: {exc}")
+            return None
+        return parse_themes_json(raw)
+
+    return None
 
 
 # ── Telegram raw-text fallback (used when Gemini is unavailable) ─────────────

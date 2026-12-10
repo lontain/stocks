@@ -36,6 +36,13 @@ jobs:
       - name: Update database
         run: python -c "import stock_data as sd; sd.update_db()"
 
+      - name: Update daily themes cache
+        env:
+          GEMINI_FREE_API_KEY: ${{ secrets.GEMINI_FREE_API_KEY }}
+        run: |
+          python -c "import themes as th; res = th.build_response(refresh=False); print('themes cached:', res.get('date'), 'open=', len(res.get('open', {}).get('themes', [])), 'close=', len(res.get('close', {}).get('themes', [])))"
+        continue-on-error: true
+
       - name: Commit and push changes
         run: |
           git config user.name "github-actions[bot]"

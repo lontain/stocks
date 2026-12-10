@@ -97,7 +97,33 @@
   @media (min-width: 1000px) { .tier2 { grid-template-columns: 64fr 36fr; } }
   .tier2 > .panel { margin-bottom: 0; }
   .chart-panel { position: relative; }
-  .chart-tools { position: absolute; top: 10px; right: 12px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; z-index: 5; }
+  .chart-head {
+    display: flex; justify-content: space-between; align-items: center;
+    flex-wrap: wrap; gap: 8px; margin-bottom: 6px;
+  }
+  .chart-head-info {
+    display: flex; align-items: center; gap: 8px;
+    flex-wrap: wrap; min-width: 0;
+  }
+  .chart-head-info #chartInfo { min-width: 0; overflow-wrap: anywhere; }
+  .chart-tools {
+    display: flex; align-items: center; gap: 6px;
+    flex-wrap: wrap; margin-left: auto;
+  }
+  .cat-head {
+    display: flex; justify-content: space-between; align-items: center;
+    flex-wrap: wrap; gap: 6px 8px;
+  }
+  .cat-head-left {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    min-width: 0; max-width: 100%; flex: 1 1 160px;
+  }
+  .cat-head-left #catTickerLabel { min-width: 0; overflow-wrap: anywhere; }
+  .cat-head-left #catTickerSelect { min-width: 0; max-width: 100%; }
+  .cat-head-actions {
+    display: flex; align-items: center; gap: 6px;
+    flex-wrap: wrap; flex-shrink: 0;
+  }
   .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
   .seg button { border: none; border-radius: 0; padding: 4px 9px; font-size: 11.5px; background: #fff; }
   .seg button + button { border-left: 1px solid var(--border); }
@@ -119,6 +145,11 @@
   .suggest .item:hover, .suggest .item.active { background: var(--panel-2); }
   .suggest .item .tk { color: var(--accent); font-weight: 600; }
   .suggest .item .nm { color: var(--muted); }
+  .suggest .item .mkt {
+    font-size: 10.5px; color: var(--muted); background: var(--panel-2);
+    border: 1px solid var(--border); border-radius: 999px;
+    padding: 1px 6px; margin-left: 4px; white-space: nowrap;
+  }
   .suggest .item.add { color: var(--muted); font-style: italic; }
 
   /* ── Tables ──────────────────────────────────────────────────────────── */
@@ -283,39 +314,39 @@
   <!-- ── Tier 2: chart (left) + inflection-point catalysts (right) ───────── -->
   <div class="tier2">
     <div class="panel chart-panel">
-      <div class="chart-tools">
-        <div class="seg" id="intervalSeg">
-          <button data-interval="30m">30분봉</button>
-          <button data-interval="daily" class="on">일봉</button>
-          <button data-interval="weekly">주봉</button>
-          <button data-interval="monthly">월봉</button>
+      <div class="chart-head">
+        <div class="chart-head-info">
+          <button id="backToCompareBtn" style="display:none;font-size:11px;padding:3px 8px;">← 비교 차트</button>
+          <span class="status" id="chartInfo"></span>
         </div>
-        <label class="ma-toggle">
-          <input type="checkbox" id="maToggle" checked /> 이평선 표시
-        </label>
-      </div>
-      <div class="row-between" style="margin-bottom:4px;">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <button id="backToCompareBtn" style="display:none;font-size:11px;padding:3px 8px;">← 비교 차트</button>
-            <span class="status" id="chartInfo"></span>
+        <div class="chart-tools">
+          <div class="seg" id="intervalSeg">
+            <button data-interval="30m">30분봉</button>
+            <button data-interval="daily" class="on">일봉</button>
+            <button data-interval="weekly">주봉</button>
+            <button data-interval="monthly">월봉</button>
           </div>
+          <label class="ma-toggle">
+            <input type="checkbox" id="maToggle" checked /> 이평선 표시
+          </label>
         </div>
+      </div>
       <div class="chart-wrap">
         <canvas id="priceChart"></canvas>
       </div>
     </div>
 
     <div class="panel">
-      <div class="row-between">
-          <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
-            <span class="status" id="catTickerLabel">–</span>
-            <select id="catTickerSelect" style="display:none;font-size:11.5px;padding:3px 7px;max-width:170px;"></select>
-          </div>
-          <div style="display:flex;align-items:center;gap:6px;">
-            <button id="catTranslateBtn" style="font-size:11.5px; padding:4px 9px;">번역 보기</button>
-            <button id="catRefreshBtn" style="font-size:11.5px; padding:4px 9px;">🔄 새로고침</button>
-          </div>
+      <div class="cat-head">
+        <div class="cat-head-left">
+          <span class="status" id="catTickerLabel">–</span>
+          <select id="catTickerSelect" style="display:none;font-size:11.5px;padding:3px 7px;min-width:0;max-width:100%;"></select>
         </div>
+        <div class="cat-head-actions">
+          <button type="button" id="catTranslateBtn" style="font-size:11.5px; padding:4px 9px;">번역 보기</button>
+          <button type="button" id="catRefreshBtn" style="font-size:11.5px; padding:4px 9px;">🔄 새로고침</button>
+        </div>
+      </div>
       <div style="margin-top:4px;"><span class="pill-note" id="catStatus"></span></div>
       <div class="cat-scroll">
         <div class="cat-list" id="catList">
@@ -422,9 +453,10 @@
     focusTicker: null,      // 하단 캔들/기사 패널이 포커스한 단일 종목
     chartMode: "auto",      // "auto" (1개=캔들, 다수=비교) | "candle" (다수 선택 중 단일 포커스)
     chartedTickers: [],     // 실제로 차트·요약에 반영된 종목 목록 (선택과 구분)
-    showTranslation: false, // 변곡점 뉴스·레딧 번역 보기 토글
-    translating: false,     // 번역 요청 진행 중
-    translateCache: new Map(), // 원문 -> 번역문 (브라우저 메모리 캐시)
+    catTranslated: false,   // 변곡점 뉴스·레딧 번역 보기 토글
+    catTranslating: false,  // 번역 요청 진행 중
+    translationCache: new Map(), // 원문 -> 번역문 (브라우저 메모리 캐시)
+    catTranslateErrTimer: null,  // 번역 실패 안내 복원 타이머
     sourceTexts: [],        // 현재 표시 중인 변곡점 원문 (번역 복원용)
     catalystData: null,     // last rendered /api/catalysts payload
     lastTouchChartIdx: null, // 모바일 탭 토글 판별용 마지막 활성 인덱스
@@ -489,7 +521,8 @@
   const API = {
     prices: "/api/prices", summary: "/api/summary", ohlcv: "/api/ohlcv",
     detail: "/api/detail", catalysts: "/api/catalysts",
-    tickers: "/api/tickers", refresh: "/api/refresh",
+    tickers: "/api/tickers", searchTickers: "/api/search-tickers",
+    refresh: "/api/refresh",
     themes: "/api/themes", themeInflections: "/api/theme-inflections",
     translate: "/api/translate",
   };
@@ -1077,7 +1110,22 @@
   }
 
   function drawCandles(ctx) {
-    const bars = state.bars;
+    const bars = (state.bars || []).map((raw) => {
+      const b = { ...raw };
+      const c = Number(b.close);
+      if (!Number.isFinite(c) || c <= 0) return b;
+      let o = Number(b.open);
+      let h = Number(b.high);
+      let l = Number(b.low);
+      if (!Number.isFinite(o) || o <= 0) o = c;
+      if (!Number.isFinite(l) || l <= 0) l = Math.min(o, c);
+      if (!Number.isFinite(h) || h <= 0) h = Math.max(o, c);
+      b.open = o;
+      b.low = Math.min(l, o, c);
+      b.high = Math.max(h, o, c);
+      b.close = c;
+      return b;
+    });
     const ticker = activeCatalystTicker() || selectedList()[0];
     const labels = bars.map((b) => b.date);
     const closes = bars.map((b) => b.close);
@@ -1188,7 +1236,14 @@
             position: "right",
             min: yMin != null ? yMin - yBotPad : undefined,
             max: yMax != null ? yMax + yTopPad : undefined,
-            ticks: { color: tickColor, font: { size: 10 } },
+            ticks: {
+              color: tickColor,
+              font: { size: 10 },
+              callback: (value) => {
+                const n = Number(value);
+                return (!Number.isFinite(n) || n < 0) ? "" : n.toLocaleString("en-US");
+              },
+            },
             grid: { color: gridColor },
           },
           y1: {
@@ -1586,7 +1641,10 @@
     state.catalystData = data;
     const disp = (text) => {
       if (!text) return text;
-      if (state.showTranslation) return state.translateCache.get(text) || text;
+      if (state.catTranslated === true) {
+        const key = String(text).trim();
+        return state.translationCache.get(key) || state.translationCache.get(text) || text;
+      }
       return text;
     };
     // Latest date first (backend may already sort, but sort defensively here).
@@ -1703,7 +1761,12 @@
   }
 
   async function loadCatalysts(force) {
-    state.showTranslation = false;
+    if (state.catTranslateErrTimer) {
+      clearTimeout(state.catTranslateErrTimer);
+      state.catTranslateErrTimer = null;
+    }
+    state.catTranslated = false;
+    state.catTranslating = false;
     const tBtn = $("catTranslateBtn");
     if (tBtn) { tBtn.textContent = "번역 보기"; tBtn.disabled = false; }
     const ticker = activeCatalystTicker();
@@ -1752,6 +1815,7 @@
 
   // ── Autocomplete (company name / ticker) + add / remove tickers ───────────
   let suggestItems = [], suggestIdx = -1;
+  let suggestTimer = null, suggestReqId = 0;
   const STATIC_SUGGEST = [
     { ticker: "AAPL", name: "Apple" }, { ticker: "MSFT", name: "Microsoft" },
     { ticker: "NVDA", name: "NVIDIA" }, { ticker: "GOOGL", name: "Alphabet" },
@@ -1811,44 +1875,108 @@
     return out;
   }
 
-  function closeSuggest() {
-    $("suggestBox").style.display = "none";
-    suggestIdx = -1;
+  function exchangeLabel(item) {
+    if (item && item.exchange) return item.exchange;
+    const tk = String((item && item.ticker) || "").toUpperCase();
+    if (tk.endsWith(".KS")) return "KOSPI";
+    if (tk.endsWith(".KQ")) return "KOSDAQ";
+    return "US";
   }
 
-  function openSuggest() {
-    const q = $("newTicker").value;
-    suggestItems = suggestCandidates(q);
+  function renderSuggestBox() {
     const box = $("suggestBox");
-    if (suggestItems.length === 0) { closeSuggest(); return; }
+    if (!suggestItems.length) { closeSuggest(); return; }
     box.innerHTML = suggestItems.map((s, i) =>
       `<div class="item${i === suggestIdx ? " active" : ""}" data-i="${i}">` +
       `<span><span class="tk">${esc(s.ticker)}</span> ` +
-      `<span class="nm">${esc(s.name || "")}</span></span>` +
+      `<span class="nm">${esc(s.name || "")}</span>` +
+      `<span class="mkt">${esc(exchangeLabel(s))}</span></span>` +
       `<span class="nm">＋ 추가</span></div>`).join("");
     box.style.display = "block";
     box.querySelectorAll(".item").forEach((el) => {
       el.addEventListener("mousedown", (ev) => {
         ev.preventDefault();
         const s = suggestItems[Number(el.dataset.i)];
-        if (s) { $("newTicker").value = s.ticker; closeSuggest(); addTicker(s.ticker); }
+        if (s) {
+          $("newTicker").value = s.ticker;
+          closeSuggest();
+          addTicker(s.ticker, s.name);
+        }
       });
     });
   }
 
-  async function addTicker(raw) {
+  function closeSuggest() {
+    if (suggestTimer) { clearTimeout(suggestTimer); suggestTimer = null; }
+    $("suggestBox").style.display = "none";
+    suggestIdx = -1;
+  }
+
+  function openSuggest(fetchRemote = true) {
+    const q = $("newTicker").value;
+    const trimmed = q.trim();
+    suggestItems = suggestCandidates(q);
+    renderSuggestBox();
+
+    if (!fetchRemote) return;
+    if (suggestTimer) { clearTimeout(suggestTimer); suggestTimer = null; }
+    if (!trimmed) return;
+
+    const reqId = ++suggestReqId;
+    suggestTimer = setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({ q: trimmed, limit: "12" });
+        const res = await fetch(API.searchTickers + "?" + params.toString());
+        if (!res.ok) return;
+        const data = await res.json();
+        if (reqId !== suggestReqId) return;
+        if ($("newTicker").value.trim() !== trimmed) return;
+
+        const merged = [];
+        const seen = new Set();
+        const push = (item) => {
+          const key = String((item && item.ticker) || "").trim().toUpperCase();
+          if (!key || seen.has(key)) return;
+          seen.add(key);
+          merged.push({
+            ticker: key,
+            name: item.name || key,
+            market: item.market || marketOf(key),
+            exchange: exchangeLabel(item),
+          });
+        };
+        (data.results || []).forEach(push);
+        suggestCandidates(trimmed).forEach(push);
+        suggestItems = merged.slice(0, 12);
+        suggestIdx = -1;
+        renderSuggestBox();
+      } catch (_) { /* keep local suggestions on network failure */ }
+    }, 250);
+  }
+
+  async function addTicker(raw, resolvedName = null) {
     const symbol = (raw || "").trim().toUpperCase();
     if (!symbol) { setAddStatus("종목 심볼을 입력하세요", true); return; }
+
+    let finalName = typeof resolvedName === "string" && resolvedName.trim()
+      ? resolvedName.trim() : null;
+    if (!finalName) {
+      const hit = suggestItems.find((s) => String(s.ticker || "").toUpperCase() === symbol);
+      if (hit && hit.name && hit.name.toUpperCase() !== symbol) {
+        finalName = hit.name;
+      }
+    }
 
     const btn = $("addBtn");
     btn.disabled = true;
     closeSuggest();
     setAddStatus(`'${symbol}' 데이터를 내려받는 중…`);
     try {
+      const payload = finalName ? { ticker: symbol, name: finalName } : { ticker: symbol };
       const res = await fetch(API.tickers, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ticker: symbol }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
@@ -2181,13 +2309,19 @@
   }
 
   async function setTranslation(on) {
+    if (state.catTranslating) return;
+    if (state.catTranslateErrTimer) {
+      clearTimeout(state.catTranslateErrTimer);
+      state.catTranslateErrTimer = null;
+    }
     const btn = $("catTranslateBtn");
     if (on) {
       const texts = currentTranslatableTexts()
-        .filter((t) => !state.translateCache.has(t));
+        .filter((t) => !state.translationCache.has(t));
       if (texts.length) {
-        state.translating = true;
+        state.catTranslating = true;
         if (btn) { btn.disabled = true; btn.textContent = "번역 중..."; }
+        let translateFailed = false;
         try {
           const res = await fetch(API.translate, {
             method: "POST",
@@ -2195,22 +2329,40 @@
             body: JSON.stringify({ texts }),
           });
           const data = await res.json();
-          if (res.ok && Array.isArray(data.translations)) {
+          if (!res.ok || !Array.isArray(data.translations)) {
+            translateFailed = true;
+          } else {
             data.translations.forEach((tr, i) => {
               const src = texts[i];
-              if (src && typeof tr === "string") state.translateCache.set(src, tr);
+              if (src && typeof tr === "string" && tr.trim() && tr.trim() !== src) {
+                state.translationCache.set(src, tr);
+              }
             });
+            const tc = Number(data.translated_count ?? 0);
+            const fc = Number(data.failed_count ?? 0);
+            if (tc === 0 && fc > 0) translateFailed = true;
           }
         } catch (_err) {
-          // 네트워크 실패 시 원문을 그대로 표시 (에러를 띄우지 않음)
+          translateFailed = true;
         } finally {
-          state.translating = false;
+          state.catTranslating = false;
           if (btn) btn.disabled = false;
+        }
+        if (translateFailed) {
+          state.catTranslated = false;
+          if (btn) btn.textContent = "번역 일시 실패 · 다시 탭";
+          state.catTranslateErrTimer = setTimeout(() => {
+            state.catTranslateErrTimer = null;
+            if (!state.catTranslating && !state.catTranslated && btn) {
+              btn.textContent = "번역 보기";
+            }
+          }, 2500);
+          return;
         }
       }
     }
-    state.showTranslation = on;
-    if (btn) btn.textContent = on ? "원본 보기" : "번역 보기";
+    state.catTranslated = !!on;
+    if (btn) btn.textContent = state.catTranslated ? "원본 보기" : "번역 보기";
     if (state.catalystData) renderCatalysts(state.catalystData);
   }
 
@@ -2357,9 +2509,10 @@
     else loadCatalysts(false);
   });
   $("catRefreshBtn").addEventListener("click", () => loadCatalysts(true));
-  $("catTranslateBtn").addEventListener("click", () => {
-    if (state.translating) return;
-    setTranslation(!state.showTranslation);
+  $("catTranslateBtn").addEventListener("click", (ev) => {
+    ev.preventDefault();
+    if (state.catTranslating) return;
+    setTranslation(!state.catTranslated);
   });
 
   // Daily leading-theme strip: session tabs + trading-day nav + refresh.
@@ -2448,22 +2601,23 @@
 
   // Autocomplete wiring.
   const nt = $("newTicker");
-  nt.addEventListener("input", openSuggest);
-  nt.addEventListener("focus", openSuggest);
+  nt.addEventListener("input", () => openSuggest(true));
+  nt.addEventListener("focus", () => openSuggest(true));
   nt.addEventListener("blur", () => setTimeout(closeSuggest, 150));
   nt.addEventListener("keydown", (ev) => {
     if (ev.key === "ArrowDown") {
       ev.preventDefault();
       suggestIdx = Math.min(suggestIdx + 1, suggestItems.length - 1);
-      openSuggest();
+      openSuggest(false);
     } else if (ev.key === "ArrowUp") {
       ev.preventDefault();
       suggestIdx = Math.max(suggestIdx - 1, -1);
-      openSuggest();
+      openSuggest(false);
     } else if (ev.key === "Enter") {
       ev.preventDefault();
       const s = suggestIdx >= 0 ? suggestItems[suggestIdx] : null;
-      addTicker(s ? s.ticker : nt.value);
+      if (s) addTicker(s.ticker, s.name);
+      else addTicker(nt.value);
     } else if (ev.key === "Escape") {
       closeSuggest();
     }

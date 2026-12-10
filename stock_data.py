@@ -30,11 +30,16 @@ data stay untouched, so the monthly chart can span the whole listing period
 
 from __future__ import annotations
 
+import html as _html
+import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
 import time
+import urllib.parse
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -45,6 +50,14 @@ import yfinance as yf
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "stocks.db"
 CSV_PATH = BASE_DIR / "stock_close_prices_202601.csv"
+
+_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/121.0.0.0 Safari/537.36"
+)
+_SEARCH_TIMEOUT = 4.5
+_KR_CODE_NAME_RE = re.compile(r"^\d{6}(?:\.(?:KS|KQ))?$")
 
 # Integrated default US universe (deduplicated). Includes the AAPL/NVDA pair
 # used by the dashboard's default comparison selection.
@@ -289,6 +302,90 @@ def init_db(db_path: Path | str = DB_PATH) -> None:
             "  ELSE 'US' END "
             "WHERE market IS NULL OR market = ''"
         )
+    sanitize_zero_ohlc(db_path)
+
+
+def _sanitize_ohlc_values(opn, high, low, close) -> tuple[float | None, float | None, float | None, float | None]:
+    """Repair missing or <= 0 Open/High/Low values when Close > 0."""
+    def _num(v):
+        return None if v is None or pd.isna(v) else float(v)
+
+    o = _num(opn)
+    h = _num(high)
+    l = _num(low)
+    c = _num(close)
+    if c is None or c <= 0:
+        return o, h, l, c
+    if o is None or o <= 0:
+        o = c
+    if l is None or l <= 0:
+        l = min(o, c)
+    if h is None or h <= 0:
+        h = max(o, c)
+    l = min(l, o, c)
+    h = max(h, o, c)
+    return o, h, l, c
+
+
+def _sanitize_ohlc_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Vectorized OHLC sanitization for DataFrames with open/high/low/close columns."""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    for col in ("open", "high", "low", "close"):
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce")
+    valid_close = out["close"].notna() & (out["close"] > 0)
+    if not valid_close.any():
+        return out
+    bad_open = valid_close & (out["open"].isna() | (out["open"] <= 0))
+    out.loc[bad_open, "open"] = out.loc[bad_open, "close"]
+    oc_min = out[["open", "close"]].min(axis=1)
+    oc_max = out[["open", "close"]].max(axis=1)
+    bad_low = valid_close & (out["low"].isna() | (out["low"] <= 0))
+    out.loc[bad_low, "low"] = oc_min.loc[bad_low]
+    bad_high = valid_close & (out["high"].isna() | (out["high"] <= 0))
+    out.loc[bad_high, "high"] = oc_max.loc[bad_high]
+    out.loc[valid_close, "low"] = out.loc[valid_close, ["low", "open", "close"]].min(axis=1)
+    out.loc[valid_close, "high"] = out.loc[valid_close, ["high", "open", "close"]].max(axis=1)
+    return out
+
+
+def sanitize_zero_ohlc(db_path: Path | str = DB_PATH) -> dict:
+    """Repair invalid (NULL / <= 0 / out-of-bounds) OHLC values in prices and monthly_prices."""
+    counts = {"prices": 0, "monthly_prices": 0}
+    with connect(db_path) as conn:
+        for table in ("prices", "monthly_prices"):
+            rows = conn.execute(
+                f"""
+                SELECT ticker, date, open, high, low, close
+                FROM {table}
+                WHERE close > 0
+                  AND (
+                    open IS NULL OR open <= 0
+                    OR high IS NULL OR high <= 0
+                    OR low IS NULL OR low <= 0
+                    OR low > MIN(open, close)
+                    OR high < MAX(open, close)
+                  )
+                """
+            ).fetchall()
+            if not rows:
+                continue
+            updates = []
+            for r in rows:
+                o, h, l, _c = _sanitize_ohlc_values(
+                    r["open"], r["high"], r["low"], r["close"]
+                )
+                updates.append((o, h, l, r["ticker"], r["date"]))
+            conn.executemany(
+                f"UPDATE {table} SET open = ?, high = ?, low = ? "
+                f"WHERE ticker = ? AND date = ?",
+                updates,
+            )
+            counts[table] = len(updates)
+    counts["total"] = counts["prices"] + counts["monthly_prices"]
+    return counts
 
 
 def upsert_tickers(tickers, db_path: Path | str = DB_PATH,
@@ -343,6 +440,8 @@ def upsert_prices(records, db_path: Path | str = DB_PATH) -> int:
             volume = rec[3] if len(rec) > 3 else None
         if close is None or pd.isna(close):
             continue
+        if len(rec) >= 7:
+            opn, high, low, close = _sanitize_ohlc_values(opn, high, low, close)
         if hasattr(date, "strftime"):
             date = date.strftime("%Y-%m-%d")
         else:
@@ -389,6 +488,7 @@ def upsert_monthly_prices(records, db_path: Path | str = DB_PATH) -> int:
         opn, high, low, close, volume = rec[2], rec[3], rec[4], rec[5], rec[6]
         if close is None or pd.isna(close):
             continue
+        opn, high, low, close = _sanitize_ohlc_values(opn, high, low, close)
         if hasattr(date, "strftime"):
             date = date.strftime("%Y-%m-%d")
         else:
@@ -538,6 +638,7 @@ def fetch_one_ticker_ohlcv(ticker: str, start: str | None = None,
             frame.index = pd.to_datetime(frame.index)
             if frame.index.tz is not None:
                 frame.index = frame.index.tz_localize(None)
+            frame = _sanitize_ohlc_frame(frame)
             return frame.sort_index()
         except Exception as exc:  # noqa: BLE001 - report and retry
             print(f"[warn] {ticker} attempt {attempt}/{max_retries} failed: {exc}",
@@ -852,6 +953,214 @@ def registered_tickers(db_path: Path | str = DB_PATH) -> list[str]:
     return rows or list(TICKERS)
 
 
+def _http_get_bytes(url: str, accept: str = "application/json, text/plain, */*",
+                    timeout: float = _SEARCH_TIMEOUT) -> bytes:
+    """Fetch raw bytes with a browser User-Agent and bounded timeout."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _BROWSER_UA,
+            "Accept": accept,
+            "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def resolve_kr_name(ticker_or_code: str) -> str | None:
+    """Resolve an official Korean stock name from Naver Stock APIs / HTML."""
+    code = str(ticker_or_code or "").strip().upper().split(".", 1)[0]
+    if not (code.isdigit() and len(code) == 6):
+        return None
+
+    # 1) Naver mobile stock basic JSON
+    try:
+        raw = _http_get_bytes(f"https://m.stock.naver.com/api/stock/{code}/basic")
+        data = json.loads(raw.decode("utf-8", "replace"))
+        name = str((data or {}).get("stockName") or "").strip()
+        if name and not _KR_CODE_NAME_RE.match(name.upper()):
+            return name
+    except Exception:  # noqa: BLE001 - fall back to autocomplete / HTML
+        pass
+
+    # 2) Naver stock autocomplete JSON
+    try:
+        q = urllib.parse.quote(code)
+        raw = _http_get_bytes(f"https://ac.stock.naver.com/ac?q={q}&target=stock")
+        data = json.loads(raw.decode("utf-8", "replace"))
+        for item in (data or {}).get("items") or []:
+            if str(item.get("code") or "").strip().upper() == code:
+                name = str(item.get("name") or "").strip()
+                if name and not _KR_CODE_NAME_RE.match(name.upper()):
+                    return name
+    except Exception:  # noqa: BLE001 - fall back to HTML title
+        pass
+
+    # 3) Naver Finance item HTML <title> fallback
+    try:
+        req = urllib.request.Request(
+            f"https://finance.naver.com/item/main.naver?code={code}",
+            headers={"User-Agent": _BROWSER_UA, "Accept-Language": "ko-KR,ko;q=0.9"},
+        )
+        with urllib.request.urlopen(req, timeout=_SEARCH_TIMEOUT) as resp:
+            raw = resp.read()
+            charset = resp.headers.get_content_charset() or "euc-kr"
+        try:
+            text = raw.decode(charset, errors="replace")
+        except LookupError:
+            text = raw.decode("euc-kr", errors="replace")
+        m = re.search(r"<title>(.*?)</title>", text, flags=re.IGNORECASE | re.DOTALL)
+        if m:
+            title = _html.unescape(m.group(1)).strip()
+            candidate = title.split(":", 1)[0].strip()
+            if (
+                candidate
+                and candidate not in {"네이버", "Npay", "네이버 페이", "네이버페이 증권", "네이버 증권"}
+                and not _KR_CODE_NAME_RE.match(candidate.upper())
+            ):
+                return candidate
+    except Exception:  # noqa: BLE001
+        pass
+
+    return None
+
+
+def _local_search_matches(query: str, limit: int) -> list[dict]:
+    """Return matching entries from the built-in ``TICKER_NAMES`` map."""
+    ql = query.lower()
+    scored: list[tuple[int, str, dict]] = []
+    for sym, nm in TICKER_NAMES.items():
+        sl = sym.lower()
+        nl = (nm or "").lower()
+        if sl == ql or nl == ql:
+            rank = 0
+        elif sl.startswith(ql) or nl.startswith(ql):
+            rank = 1
+        elif ql in sl or ql in nl:
+            rank = 2
+        else:
+            continue
+        mkt = market_of(sym)
+        if sym.endswith(".KS"):
+            exch = "KOSPI"
+        elif sym.endswith(".KQ"):
+            exch = "KOSDAQ"
+        else:
+            exch = "US"
+        scored.append((rank, sym, {
+            "ticker": sym,
+            "name": nm or sym,
+            "market": mkt,
+            "exchange": exch,
+        }))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in scored[:limit]]
+
+
+def _search_yahoo_fallback(query: str, limit: int) -> list[dict]:
+    """Fallback ticker search via Yahoo Finance search JSON endpoint."""
+    q = urllib.parse.quote(query)
+    url = f"https://query1.finance.yahoo.com/v1/finance/search?q={q}&quotesCount={limit}&newsCount=0"
+    raw = _http_get_bytes(url)
+    data = json.loads(raw.decode("utf-8", "replace"))
+    out: list[dict] = []
+    for qitem in (data or {}).get("quotes") or []:
+        sym = str(qitem.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        nm = str(qitem.get("shortname") or qitem.get("longname") or sym).strip()
+        if sym.endswith(".KS"):
+            mkt, exch = "KR", "KOSPI"
+        elif sym.endswith(".KQ"):
+            mkt, exch = "KR", "KOSDAQ"
+        else:
+            mkt = "US"
+            exch = str(qitem.get("exchDisp") or qitem.get("exchange") or "US").strip()
+        out.append({
+            "ticker": sym,
+            "name": nm,
+            "market": mkt,
+            "exchange": exch,
+        })
+    return out
+
+
+def search_tickers(query: str, limit: int = 12) -> list[dict]:
+    """Search KR (KOSPI/KOSDAQ) and US tickers via Naver autocomplete + local map.
+
+    Returns ``[{"ticker", "name", "market", "exchange"}]`` deduplicated by
+    uppercase ticker. Falls back to Yahoo Finance search when Naver is
+    unreachable.
+    """
+    q = (query or "").strip()
+    if not q:
+        return []
+    limit = max(1, min(int(limit), 50))
+
+    results: list[dict] = []
+    seen: set[str] = set()
+
+    def _add(entry: dict) -> None:
+        sym = str(entry.get("ticker") or "").strip().upper()
+        if not sym or sym in seen:
+            return
+        seen.add(sym)
+        results.append({
+            "ticker": sym,
+            "name": str(entry.get("name") or sym).strip(),
+            "market": str(entry.get("market") or market_of(sym)),
+            "exchange": str(entry.get("exchange") or "US"),
+        })
+
+    for local_item in _local_search_matches(q, limit):
+        _add(local_item)
+
+    naver_ok = False
+    try:
+        url = f"https://ac.stock.naver.com/ac?q={urllib.parse.quote(q)}&target=stock"
+        raw = _http_get_bytes(url)
+        data = json.loads(raw.decode("utf-8", "replace"))
+        naver_ok = True
+        for item in (data or {}).get("items") or []:
+            code = str(item.get("code") or "").strip().upper()
+            name = str(item.get("name") or "").strip()
+            type_code = str(item.get("typeCode") or "").strip().upper()
+            type_name = str(item.get("typeName") or "").strip()
+            nation = str(item.get("nationCode") or "").strip().upper()
+            if not code:
+                continue
+            is_kr = (
+                nation == "KOR"
+                or "KOSPI" in type_code
+                or "KOSDAQ" in type_code
+                or "코스피" in type_name
+                or "코스닥" in type_name
+            )
+            if is_kr and code.isdigit() and len(code) == 6:
+                if "KOSDAQ" in type_code or "코스닥" in type_name:
+                    _add({"ticker": f"{code}.KQ", "name": name or code,
+                          "market": "KR", "exchange": "KOSDAQ"})
+                elif "KOSPI" in type_code or "코스피" in type_name:
+                    _add({"ticker": f"{code}.KS", "name": name or code,
+                          "market": "KR", "exchange": "KOSPI"})
+            elif nation == "USA" or type_code in ("NASDAQ", "NYSE", "AMEX", "NYSEARCA", "NYSE ARCA"):
+                us_sym = code.replace(".", "-")
+                _add({"ticker": us_sym, "name": name or us_sym,
+                      "market": "US", "exchange": type_code or "US"})
+    except Exception:  # noqa: BLE001 - fall back to Yahoo Finance search
+        naver_ok = False
+
+    if not naver_ok:
+        try:
+            for yitem in _search_yahoo_fallback(q, limit):
+                _add(yitem)
+        except Exception:  # noqa: BLE001
+            pass
+
+    return results[:limit]
+
+
 def resolve_name(ticker: str) -> str | None:
     """Look up a friendly company name for `ticker` via yfinance.
 
@@ -940,7 +1249,17 @@ def add_ticker(ticker: str, name: str | None = None,
             f"'{ticker}' 종목을 찾을 수 없거나 데이터가 없습니다 "
             f"(Yahoo Finance 심볼을 확인하세요)")
 
-    resolved = name or TICKER_NAMES.get(ticker) or resolve_name(ticker) or ticker
+    clean_name = name.strip() if isinstance(name, str) and name.strip() else None
+    if market_of(ticker) == "KR":
+        resolved = (
+            clean_name
+            or TICKER_NAMES.get(ticker)
+            or resolve_kr_name(ticker)
+            or resolve_name(ticker)
+            or ticker
+        )
+    else:
+        resolved = clean_name or TICKER_NAMES.get(ticker) or resolve_name(ticker) or ticker
     upsert_tickers([ticker], db_path)
 
     # Override the auto-generated name with the resolved one.
@@ -990,6 +1309,39 @@ def remove_ticker(ticker: str, drop_prices: bool = True,
         raise ValueError(f"'{ticker}' 는 등록되어 있지 않습니다")
     return {"ticker": ticker, "prices_deleted": deleted,
             "meta_removed": bool(removed_meta)}
+
+
+def repair_kr_ticker_names(db_path: Path | str = DB_PATH) -> dict:
+    """Repair KR rows in `tickers` whose stored name is just a ticker/code."""
+    init_db(db_path)
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT ticker, name FROM tickers WHERE market = 'KR'"
+        ).fetchall()
+
+    candidates = 0
+    changes: list[tuple[str, str]] = []
+    for r in rows:
+        sym = str(r["ticker"] or "").strip().upper()
+        cur = str(r["name"] or "").strip()
+        if not cur or cur.upper() == sym or _KR_CODE_NAME_RE.match(cur.upper()):
+            candidates += 1
+            resolved = TICKER_NAMES.get(sym) or resolve_kr_name(sym)
+            if resolved and not _KR_CODE_NAME_RE.match(resolved.strip().upper()):
+                changes.append((sym, resolved.strip()))
+
+    if changes:
+        with connect(db_path) as conn:
+            conn.executemany(
+                "UPDATE tickers SET name = ? WHERE ticker = ?",
+                [(nm, sym) for sym, nm in changes],
+            )
+    return {
+        "checked": len(rows),
+        "candidates": candidates,
+        "updated": len(changes),
+        "changes": changes,
+    }
 
 
 # ── Query helpers used by the API ────────────────────────────────────────────
@@ -1404,12 +1756,13 @@ def _window_bars(df: pd.DataFrame, ticker: str, interval: str, market: str,
     for date, r in window.iterrows():
         def _num(v):
             return None if v is None or pd.isna(v) else round(float(v), 4)
+        o, h, l, c = _sanitize_ohlc_values(r["open"], r["high"], r["low"], r["close"])
         bars.append({
             "date": date.strftime("%Y-%m-%d"),
-            "open": _num(r["open"]),
-            "high": _num(r["high"]),
-            "low": _num(r["low"]),
-            "close": _num(r["close"]),
+            "open": _num(o),
+            "high": _num(h),
+            "low": _num(l),
+            "close": _num(c),
             "volume": _num(r["volume"]),
         })
     return {"ticker": ticker, "interval": interval, "market": market,
@@ -1451,6 +1804,7 @@ def query_ohlcv(ticker: str, start: str | None = None, end: str | None = None,
         # to resampling the daily store when the monthly store is still empty.
         df = _load_monthly_bars(ticker, db_path)
         if not df.empty:
+            df = _sanitize_ohlc_frame(df)
             if end:
                 df = df[df.index <= pd.Timestamp(end)]
             return _window_bars(df, ticker, interval, market, name,
@@ -1472,6 +1826,7 @@ def query_ohlcv(ticker: str, start: str | None = None, end: str | None = None,
 
     df["date"] = pd.to_datetime(df["date"])
     df = df.set_index("date")
+    df = _sanitize_ohlc_frame(df)
     # Keep the full pre-`start` history (needed for the MA warm-up) — only the
     # upper bound is applied here, resampling runs over the complete series.
     if end:

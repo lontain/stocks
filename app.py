@@ -120,42 +120,166 @@ class TranslateRequest(BaseModel):
 _TRANSLATE_CACHE: dict[str, str] = {}
 _TRANSLATE_LOCK = threading.Lock()
 _KOREAN_RE = re.compile(r"[\uac00-\ud7a3]")
+_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/121.0.0.0 Safari/537.36"
+)
+_BATCH_SEP = "\n<<<SEP>>>\n"
+_BATCH_SEP_RE = re.compile(r"\s*<{2,3}\s*SEP\s*>{2,3}\s*")
+_BATCH_MAX_CHARS = 1200
 
 
-def _translate_one(text: str) -> str:
-    """Translate one string to Korean via Google's free gtx endpoint.
+def _is_mostly_korean(text: str) -> bool:
+    """True when text already contains substantial Korean (>=4 chars or >=30%)."""
+    ko_chars = len(_KOREAN_RE.findall(text))
+    if ko_chars >= 4:
+        return True
+    non_ws = len(re.sub(r"\s+", "", text))
+    return non_ws > 0 and (ko_chars / non_ws) >= 0.30
 
-    Returns the input unchanged when it already contains Korean, when it is
-    blank, or when the free endpoint fails for any reason (never raises).
-    """
-    src = (text or "").strip()
-    if not src or _KOREAN_RE.search(src):
-        return text
-    with _TRANSLATE_LOCK:
-        cached = _TRANSLATE_CACHE.get(src)
-    if cached is not None:
-        return cached
+
+def _translate_via_gtx(text: str) -> str | None:
+    """Translate via translate.googleapis.com/translate_a/single."""
     try:
         params = urllib.parse.urlencode(
-            {"client": "gtx", "sl": "auto", "tl": "ko", "dt": "t", "q": src})
-        url = ("https://translate.googleapis.com/translate_a/single?"
-               + params)
+            {"client": "gtx", "sl": "auto", "tl": "ko", "dt": "t", "q": text})
+        url = f"https://translate.googleapis.com/translate_a/single?{params}"
         req = urllib.request.Request(
-            url, headers={"User-Agent": "Mozilla/5.0 (compatible; "
-                                        "StockDashboard/1.0)"})
+            url, headers={"User-Agent": _BROWSER_UA, "Accept-Language": "ko-KR,ko;q=0.9"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             payload = json.loads(resp.read().decode("utf-8", "replace"))
         parts: list[str] = []
         for seg in (payload[0] or []):
             if seg and seg[0]:
                 parts.append(seg[0])
-        out = "".join(parts).strip() or text
-    except Exception:  # noqa: BLE001 - fall back to the original text
-        return text
-    # Only cache a real translation; do not poison the cache on failure.
+        out = "".join(parts).strip()
+        return out or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _translate_via_clients5(text: str) -> str | None:
+    """Fallback free translation via clients5.google.com/translate_a/t."""
+    try:
+        params = urllib.parse.urlencode(
+            {"client": "dict-chrome-ex", "sl": "auto", "tl": "ko", "q": text})
+        url = f"https://clients5.google.com/translate_a/t?{params}"
+        req = urllib.request.Request(
+            url, headers={"User-Agent": _BROWSER_UA, "Accept-Language": "ko-KR,ko;q=0.9"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+        out = ""
+        if isinstance(payload, list):
+            parts: list[str] = []
+            for item in payload:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, list) and item and isinstance(item[0], str):
+                    parts.append(item[0])
+            out = "".join(parts).strip()
+        elif isinstance(payload, dict) and isinstance(payload.get("sentences"), list):
+            out = "".join(str(s.get("trans") or "") for s in payload["sentences"] if isinstance(s, dict)).strip()
+        return out or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _translate_raw(text: str) -> str | None:
+    """Try primary gtx then clients5 fallback; return None if unchanged or failed."""
+    src = text.strip()
+    if not src:
+        return None
+    for fn in (_translate_via_gtx, _translate_via_clients5):
+        res = fn(src)
+        if res and res.strip() and res.strip() != src:
+            return res.strip()
+    return None
+
+
+def _translate_batch(texts: list[str]) -> tuple[list[str], int, int]:
+    """Batch-translate unique English texts in chunks (~1200 chars) with fallback."""
+    if not texts:
+        return [], 0, 0
+
     with _TRANSLATE_LOCK:
-        _TRANSLATE_CACHE[src] = out
-    return out
+        cached_snap = dict(_TRANSLATE_CACHE)
+
+    pending: list[str] = []
+    seen_pending: set[str] = set()
+    for orig in texts:
+        src = (orig or "").strip()
+        if not src or _is_mostly_korean(src) or src in cached_snap or src in seen_pending:
+            continue
+        seen_pending.add(src)
+        pending.append(src)
+
+    # Pack pending texts into chunks of <= _BATCH_MAX_CHARS.
+    chunks: list[list[str]] = []
+    cur_chunk: list[str] = []
+    cur_len = 0
+    for item in pending:
+        added = len(item) + (len(_BATCH_SEP) if cur_chunk else 0)
+        if cur_chunk and (cur_len + added > _BATCH_MAX_CHARS):
+            chunks.append(cur_chunk)
+            cur_chunk = [item]
+            cur_len = len(item)
+        else:
+            cur_chunk.append(item)
+            cur_len += added
+    if cur_chunk:
+        chunks.append(cur_chunk)
+
+    new_translations: dict[str, str] = {}
+    for chunk in chunks:
+        if len(chunk) == 1:
+            tr = _translate_raw(chunk[0])
+            if tr:
+                new_translations[chunk[0]] = tr
+            continue
+
+        joined = _BATCH_SEP.join(chunk)
+        raw_tr = _translate_raw(joined)
+        parts = [p.strip() for p in _BATCH_SEP_RE.split(raw_tr)] if raw_tr else []
+        if raw_tr and len(parts) == len(chunk) and all(parts):
+            for src, part in zip(chunk, parts):
+                if part != src:
+                    new_translations[src] = part
+        else:
+            # Separator mismatch or chunk failure -> safely fall back per item.
+            for src in chunk:
+                tr = _translate_raw(src)
+                if tr:
+                    new_translations[src] = tr
+
+    if new_translations:
+        with _TRANSLATE_LOCK:
+            _TRANSLATE_CACHE.update(new_translations)
+            cached_snap.update(new_translations)
+
+    out: list[str] = []
+    translated_count = 0
+    failed_count = 0
+    for orig in texts:
+        src = (orig or "").strip()
+        if not src or _is_mostly_korean(src):
+            out.append(orig)
+            continue
+        tr = cached_snap.get(src)
+        if tr and tr != src:
+            out.append(tr)
+            translated_count += 1
+        else:
+            out.append(orig)
+            failed_count += 1
+
+    return out, translated_count, failed_count
+
+
+def _translate_one(text: str) -> str:
+    """Translate one string to Korean (wrapper over ``_translate_batch``)."""
+    out, _, _ = _translate_batch([text])
+    return out[0] if out else text
 
 
 def _parse_tickers(tickers: str | None) -> list[str]:
@@ -178,6 +302,18 @@ def index() -> FileResponse:
     if not index_path.exists():
         raise HTTPException(status_code=500, detail="index.html not found")
     return FileResponse(str(index_path))
+
+
+@app.get("/api/search-tickers")
+def api_search_tickers(
+    q: str = Query("", description="Korean/English stock name or ticker query"),
+    limit: int = Query(12, ge=1, le=30, description="max matches to return"),
+) -> dict:
+    """Search KR (KOSPI/KOSDAQ) and US tickers by name or symbol."""
+    query = (q or "").strip()
+    if not query:
+        return {"query": "", "results": []}
+    return {"query": query, "results": sd.search_tickers(query, limit=limit)}
 
 
 @app.get("/api/tickers")
@@ -459,15 +595,19 @@ def api_theme_inflections(
 
 @app.post("/api/translate")
 def api_translate(payload: TranslateRequest) -> dict:
-    """Translate a batch of headlines to Korean using a free endpoint.
+    """Translate a batch of headlines to Korean using chunked requests + fallback.
 
-    Uses only the Python standard library (no paid LLM/translation API) and an
-    in-memory cache so repeated sentences are not re-fetched. Strings that
-    already contain Korean, blank strings, and any failed translation are
-    returned unchanged so the endpoint never errors on upstream failures.
+    Groups unique uncached English strings into ~1,200-character chunks to
+    avoid per-sentence rate limits, falls back to ``clients5`` if the primary
+    endpoint fails or echoes the source, and reports ``translated_count`` /
+    ``failed_count`` alongside ``translations``.
     """
-    translations = [_translate_one(t) for t in payload.texts]
-    return {"translations": translations}
+    translations, translated_count, failed_count = _translate_batch(payload.texts)
+    return {
+        "translations": translations,
+        "translated_count": translated_count,
+        "failed_count": failed_count,
+    }
 
 
 @app.post("/api/refresh")

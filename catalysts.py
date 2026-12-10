@@ -32,6 +32,7 @@ MAX_HEADLINES = 5
 MAX_REDDIT = 5
 MAX_RATINGS = 6
 NAVER_MAX_PAGES = 6  # 50건 x 6페이지 = 최근 300건 내 우선 매칭 후 Google 폴백
+THEME_FETCH_TIMEOUT = 15.0
 
 KST = timezone(timedelta(hours=9))
 _cache: dict[str, tuple[float, dict]] = {}
@@ -475,23 +476,69 @@ _KR_STOCK_THEME_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _cached_day_themes(day: str, limit: int = th.MAX_THEMES) -> list[dict]:
-    """DB(daily_themes)에 이미 캐시된 당일 장마감/개장 주도 테마를 즉시 조회."""
+def _cached_day_themes(day: str, limit: int = th.MAX_THEMES,
+                       auto_fetch: bool = True) -> list[dict]:
+    """DB(daily_themes)에서 당일 장마감/개장 주도 테마를 조회 (미캐시 시 자동 수집)."""
+    close_cached = th.load_themes(day, "close")
+    if close_cached and close_cached.get("themes"):
+        return close_cached["themes"][:limit]
+    open_cached = th.load_themes(day, "open")
+    if open_cached and open_cached.get("themes"):
+        return open_cached["themes"][:limit]
+
+    # 두 세션 모두 이미 DB에 기록돼 있으면(빈 결과 포함) 재수집하지 않음
+    if close_cached is not None and open_cached is not None:
+        return []
+    if not auto_fetch:
+        return []
+
+    resp_holder: dict[str, dict] = {}
+    err_holder: dict[str, Exception] = {}
+
+    def _fetch() -> None:
+        try:
+            resp_holder["res"] = th.build_response(date=day, refresh=False)
+        except Exception as exc:  # noqa: BLE001 - skip failed date only
+            err_holder["exc"] = exc
+
+    worker = threading.Thread(target=_fetch, daemon=True)
+    worker.start()
+    worker.join(timeout=THEME_FETCH_TIMEOUT)
+    if worker.is_alive():
+        print(f"[catalysts] theme fetch timed out for {day}")
+        return []
+    if "exc" in err_holder:
+        print(f"[catalysts] theme fetch failed for {day}: {err_holder['exc']}")
+        return []
+
+    # DB 캐시 재조회 (최대 MAX_THEMES=7건 확보)
     for sess in ("close", "open"):
         cached = th.load_themes(day, sess)
         if cached and cached.get("themes"):
             return cached["themes"][:limit]
+
+    # DB가 비어있을 때(테스트 mock 등)는 build_response 반환값에서 폴백 조회
+    res = resp_holder.get("res") or {}
+    for sess in ("close", "open"):
+        themes = (res.get(sess) or {}).get("themes") or []
+        if themes:
+            return list(themes)[:limit]
     return []
 
 
 def _select_kr_context_themes(day: str, subject: str) -> tuple[list[str], str | None]:
-    """Select up to 3 KR themes from DB cache: top-2 + 1 stock-related in 3~7th."""
-    all_themes = _cached_day_themes(day, limit=th.MAX_THEMES)
+    """Select up to 3 KR themes: top-2 + 1 stock-related in 3~7th, else top-3."""
+    all_themes = _cached_day_themes(day, limit=th.MAX_THEMES, auto_fetch=True)
     if not all_themes:
         return [], None
 
-    top2 = [str(t.get("theme", "")).strip() for t in all_themes[:2]
-            if str(t.get("theme", "")).strip()]
+    ordered_names: list[str] = []
+    for t in all_themes:
+        tn = str(t.get("theme", "")).strip()
+        if tn and tn not in ordered_names:
+            ordered_names.append(tn)
+
+    top2 = ordered_names[:2]
     aliases = _subject_aliases(subject)
     alias_norms = {th._norm(a) for a in aliases if th._norm(a)}
     keywords = _KR_STOCK_THEME_KEYWORDS.get(subject, ())
@@ -517,7 +564,7 @@ def _select_kr_context_themes(day: str, subject: str) -> tuple[list[str], str | 
         if leader_hit or kw_hit:
             return top2 + [tname], tname
 
-    return top2, None
+    return ordered_names[:3], None
 
 
 def _build_market_context(market: str, subject: str, day: str,
@@ -609,9 +656,13 @@ def build_catalysts(ticker: str, start: str, end: str,
                 sources["reddit"]["ok"] = False
                 sources["reddit"]["error"] = f"{type(exc).__name__}: {exc}"
 
-        # 개별 기사가 0건일 때 DB에 캐시된 당일 주도 테마를 보조 컨텍스트로 제공
-        market_themes = _cached_day_themes(day, limit=3) if (kr and not headlines) else []
+        # 미캐시 날짜가 있으면 market_context에서 한 번만 자동 수집·캐시한 뒤
+        # market_themes는 DB 캐시만 즉시 조회
         market_context = _build_market_context(market, subject, day, index_pct_map)
+        market_themes = (
+            _cached_day_themes(day, limit=3, auto_fetch=False)
+            if (kr and not headlines) else []
+        )
 
         timeline.append({
             "date": day,

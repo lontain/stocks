@@ -16,6 +16,7 @@ GET    /api/themes             -> daily leading sector/theme summary (open/close
 GET    /api/theme-inflections  -> price inflections + news on a given date
 POST   /api/translate          -> free Google Translate (ko) for news headlines
 POST   /api/refresh            -> incrementally download latest data from yfinance
+GET    /api/refresh-status     -> current refresh state + latest DB date
 
 Run:
     python app.py            # http://localhost:8000
@@ -26,11 +27,13 @@ or:
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
@@ -45,7 +48,52 @@ import themes as th
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
-app = FastAPI(title="Stock Close Price Dashboard", version="1.2.0")
+_REFRESH_LOCK = threading.Lock()
+_REFRESH_STATE: dict[str, object] = {
+    "running": False,
+    "started_at": None,
+    "finished_at": None,
+    "error": None,
+}
+
+
+def _run_refresh() -> dict:
+    """Run ``sd.update_db()`` guarded by ``_REFRESH_LOCK`` to avoid overlap."""
+    if not _REFRESH_LOCK.acquire(blocking=False):
+        return {"already_running": True, "rows": 0}
+    try:
+        _REFRESH_STATE["running"] = True
+        _REFRESH_STATE["started_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        _REFRESH_STATE["error"] = None
+        return sd.update_db()
+    except Exception as exc:  # noqa: BLE001
+        _REFRESH_STATE["error"] = str(exc)
+        raise
+    finally:
+        _REFRESH_STATE["running"] = False
+        _REFRESH_STATE["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        _REFRESH_LOCK.release()
+
+
+def _startup_refresh_worker() -> None:
+    try:
+        _run_refresh()
+    except Exception:  # noqa: BLE001 - recorded in _REFRESH_STATE["error"]
+        pass
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # Disabled by default so Render free tier avoids startup Yahoo 401/429 blocks
+    # (GitHub Actions updates stocks.db daily). Opt in via AUTO_REFRESH_ON_STARTUP=1.
+    if os.environ.get("AUTO_REFRESH_ON_STARTUP") == "1":
+        t = threading.Thread(target=_startup_refresh_worker, daemon=True)
+        t.start()
+    yield
+
+
+app = FastAPI(title="Stock Close Price Dashboard", version="1.2.0",
+              lifespan=_lifespan)
 
 # Serve static assets (Chart.js is loaded from a CDN in the HTML page).
 STATIC_DIR.mkdir(exist_ok=True)
@@ -431,9 +479,21 @@ def api_refresh() -> dict:
     Yahoo Finance requests, triggering 429/401 throttling. Monthly history is
     built separately via ``backfill_monthly`` when needed.
     """
-    summary = sd.update_db()
+    summary = _run_refresh()
     lo, hi = sd.get_date_range()
     return {"result": summary, "date_min": lo, "date_max": hi}
+
+
+@app.get("/api/refresh-status")
+def api_refresh_status() -> dict:
+    """Return current background/manual refresh status and latest stored date."""
+    _, hi = sd.get_date_range()
+    return {
+        "running": bool(_REFRESH_STATE["running"]),
+        "date_max": hi,
+        "latest": hi or datetime.now().strftime("%Y-%m-%d"),
+        "error": _REFRESH_STATE["error"],
+    }
 
 
 if __name__ == "__main__":

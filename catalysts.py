@@ -434,13 +434,110 @@ def fetch_wall_street(ticker: str, spike_date: str, window: int = 2) -> list[dic
 
 
 # ── Timeline assembly ────────────────────────────────────────────────────────
-def _cached_day_themes(day: str) -> list[dict]:
+_MARKET_INDEX_SPEC: dict[str, list[tuple[str, str]]] = {
+    "KR": [("^KS11", "코스피"), ("^KQ11", "코스닥")],
+    "US": [("^GSPC", "S&P500"), ("^IXIC", "나스닥")],
+}
+
+_KR_STOCK_THEME_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "알테오젠": ("바이오", "제약", "헬스케어", "신약"),
+    "셀트리온": ("바이오", "제약", "헬스케어", "신약"),
+    "삼성바이오로직스": ("바이오", "제약", "헬스케어", "신약"),
+    "시지메드텍": ("바이오", "제약", "헬스케어", "신약"),
+    "삼성전자": ("반도체", "HBM", "기판"),
+    "SK하이닉스": ("반도체", "HBM", "기판"),
+    "HPSP": ("반도체", "HBM", "기판"),
+    "브이엠": ("반도체", "HBM", "기판"),
+    "코리아써키트": ("반도체", "HBM", "기판"),
+    "한화에어로스페이스": ("방산", "우주"),
+    "현대로템": ("방산", "우주"),
+    "HD현대중공업": ("조선",),
+    "한화오션": ("조선",),
+    "두산에너빌리티": ("전력", "원전", "변압기"),
+    "LS ELECTRIC": ("전력", "원전", "변압기"),
+    "클로봇": ("로봇",),
+    "LG에너지솔루션": ("2차전지", "배터리"),
+    "후성": ("2차전지", "배터리"),
+    "대한광통신": ("통신", "광통신", "5G"),
+    "RFHIC": ("통신", "광통신", "5G"),
+    "범한퓨얼셀": ("수소", "연료전지"),
+    "엑스게이트": ("보안", "양자"),
+    "미래에셋증권": ("금융", "증권", "보험", "은행"),
+    "한화생명": ("금융", "증권", "보험", "은행"),
+    "KB금융": ("금융", "증권", "보험", "은행"),
+    "신한지주": ("금융", "증권", "보험", "은행"),
+    "한국콜마": ("화장품", "뷰티"),
+    "현대차": ("자동차", "자율주행"),
+    "기아": ("자동차", "자율주행"),
+    "NAVER": ("AI", "인터넷", "플랫폼"),
+    "카카오": ("AI", "인터넷", "플랫폼"),
+    "POSCO홀딩스": ("철강", "리튬", "2차전지"),
+}
+
+
+def _cached_day_themes(day: str, limit: int = th.MAX_THEMES) -> list[dict]:
     """DB(daily_themes)에 이미 캐시된 당일 장마감/개장 주도 테마를 즉시 조회."""
     for sess in ("close", "open"):
         cached = th.load_themes(day, sess)
         if cached and cached.get("themes"):
-            return cached["themes"][:3]
+            return cached["themes"][:limit]
     return []
+
+
+def _select_kr_context_themes(day: str, subject: str) -> tuple[list[str], str | None]:
+    """Select up to 3 KR themes from DB cache: top-2 + 1 stock-related in 3~7th."""
+    all_themes = _cached_day_themes(day, limit=th.MAX_THEMES)
+    if not all_themes:
+        return [], None
+
+    top2 = [str(t.get("theme", "")).strip() for t in all_themes[:2]
+            if str(t.get("theme", "")).strip()]
+    aliases = _subject_aliases(subject)
+    alias_norms = {th._norm(a) for a in aliases if th._norm(a)}
+    keywords = _KR_STOCK_THEME_KEYWORDS.get(subject, ())
+
+    for item in all_themes[2:7]:
+        tname = str(item.get("theme", "")).strip()
+        if not tname or tname in top2:
+            continue
+        leaders = [str(x).strip() for x in (item.get("leaders") or []) if x]
+        leader_hit = False
+        for leader in leaders:
+            ln = th._norm(leader)
+            if any(a.lower() in leader.lower() for a in aliases) or (
+                ln and any(an == ln or an in ln or ln in an for an in alias_norms)
+            ):
+                leader_hit = True
+                break
+
+        reason = str(item.get("reason", "") or "")
+        haystack = f"{tname} {reason}".lower()
+        kw_hit = any(kw.lower() in haystack for kw in keywords)
+
+        if leader_hit or kw_hit:
+            return top2 + [tname], tname
+
+    return top2, None
+
+
+def _build_market_context(market: str, subject: str, day: str,
+                          index_pct_map: dict[str, dict[str, float]]) -> dict:
+    """Build single-line market index & KR theme context for one spike date."""
+    day_idx = index_pct_map.get(day, {})
+    indices = [
+        {"label": label, "pct": day_idx[sym]}
+        for sym, label in _MARKET_INDEX_SPEC.get(market, ())
+        if sym in day_idx
+    ]
+    if market == "KR":
+        themes, matched = _select_kr_context_themes(day, subject)
+    else:
+        themes, matched = [], None
+    return {
+        "indices": indices,
+        "themes": themes,
+        "matched_theme": matched,
+    }
 
 
 def build_catalysts(ticker: str, start: str, end: str,
@@ -448,7 +545,12 @@ def build_catalysts(ticker: str, start: str, end: str,
     ticker = ticker.strip().upper()
     market = sd.ticker_market(ticker)
     display_name = sd.ticker_name(ticker)
+    subject = news_subject(ticker)
     spikes = sd.find_spike_days(ticker, start, end, max_days=max_days)
+
+    idx_symbols = [sym for sym, _ in _MARKET_INDEX_SPEC.get(market, ())]
+    index_pct_map = sd.get_index_pct_changes(
+        idx_symbols, [s["date"] for s in spikes])
 
     kr = market == "KR"
     sources = {
@@ -508,7 +610,8 @@ def build_catalysts(ticker: str, start: str, end: str,
                 sources["reddit"]["error"] = f"{type(exc).__name__}: {exc}"
 
         # 개별 기사가 0건일 때 DB에 캐시된 당일 주도 테마를 보조 컨텍스트로 제공
-        market_themes = _cached_day_themes(day) if (kr and not headlines) else []
+        market_themes = _cached_day_themes(day, limit=3) if (kr and not headlines) else []
+        market_context = _build_market_context(market, subject, day, index_pct_map)
 
         timeline.append({
             "date": day,
@@ -521,6 +624,7 @@ def build_catalysts(ticker: str, start: str, end: str,
             "ratings": ratings,
             "reddit": reddit_items,
             "market_themes": market_themes,
+            "market_context": market_context,
         })
 
     return {

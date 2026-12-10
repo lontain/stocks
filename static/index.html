@@ -145,6 +145,15 @@
   .cat-card.down { border-left-color: var(--down); }
   .cat-card.up { border-left-color: var(--up); }
   .cat-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .cat-market-ctx {
+    font-size: 11.5px; color: var(--muted); margin-bottom: 6px;
+    padding-bottom: 5px; border-bottom: 1px dashed var(--border);
+    line-height: 1.4;
+  }
+  .cat-market-ctx .idx-up { color: var(--up); font-weight: 600; }
+  .cat-market-ctx .idx-down { color: var(--down); font-weight: 600; }
+  .cat-market-ctx .ctx-themes { color: var(--text); margin-left: 4px; }
+  .cat-market-ctx .ctx-themes strong { font-weight: 700; color: var(--text); }
   .cat-date { font-weight: 700; font-size: 13px; }
   .cat-metrics { font-size: 11.5px; color: var(--muted); }
   .cat-metrics .pct.up { color: var(--up); font-weight: 600; }
@@ -418,6 +427,7 @@
     translateCache: new Map(), // 원문 -> 번역문 (브라우저 메모리 캐시)
     sourceTexts: [],        // 현재 표시 중인 변곡점 원문 (번역 복원용)
     catalystData: null,     // last rendered /api/catalysts payload
+    lastTouchChartIdx: null, // 모바일 탭 토글 판별용 마지막 활성 인덱스
   };
   // High-contrast palette. Colors are assigned *sequentially by the current
   // chart selection order* (0, 1, 2, …) — see colorForSelected() — so the
@@ -438,8 +448,16 @@
     ma5: "#EC4899", ma20: "#F59E0B", ma50: "#10B981",
     ma60: "#0EA5E9", ma200: "#8B5CF6",
     volUp: "rgba(244,63,94,0.25)", volDown: "rgba(59,130,246,0.25)",
-    volUpHot: "#E11D48", volDownHot: "#2563EB",
+    volUpHot: "rgba(225,29,72,0.35)", volDownHot: "rgba(37,99,235,0.35)",
   };
+  function hexToRgba(hex, alpha) {
+    const h = String(hex || "").replace("#", "");
+    if (h.length !== 6) return hex;
+    const r = parseInt(h.slice(0, 2), 16);
+    const g = parseInt(h.slice(2, 4), 16);
+    const b = parseInt(h.slice(4, 6), 16);
+    return `rgba(${r},${g},${b},${alpha})`;
+  }
   // Moving-average sets per chart interval. Monthly switches to the shorter
   // MA5/MA20/MA60 trio (a common convention for monthly charts); 30분봉·일봉·주봉
   // keep the classic MA20/MA50/MA200 set. `key` indexes state.barMA.
@@ -574,6 +592,7 @@
       state.markets[t.ticker] = t.market || "US";
       state.names[t.ticker] = t.name || t.ticker;
     });
+    const prevLatest = state.lastRange.latest || state.lastRange.max || null;
     state.lastRange = {
       min: data.date_min, max: data.date_max,
       latest: data.latest || data.date_max,
@@ -586,12 +605,15 @@
 
     const s = $("start"), e = $("end");
     if (data.date_min) s.min = data.date_min;
-    if (data.latest) { s.max = data.latest; e.max = data.latest; }
-    // Default End = most recent trading day in the DB; Start auto-fits the
-    // current bar interval (30m: ~10 trading days, daily: ~5 months, weekly:
-    // ~2y2m, monthly: ~11~12y — see applyIntervalRange()).
-    if (!e.value) e.value = data.latest || data.date_max || "";
+    const newLatest = data.latest || data.date_max || "";
+    if (newLatest) { s.max = newLatest; e.max = newLatest; }
+    // Default End = most recent trading day in the DB; also advance End when
+    // it was sitting on the previous DB latest before a manual refresh.
+    if (!e.value || (prevLatest && e.value === prevLatest)) {
+      e.value = newLatest;
+    }
     applyIntervalRange(true);
+    updateThemeDateUI();
 
     // If the active tab has no tickers (e.g. only US registered), fall back.
     if (!state.allTickers.some((t) => (t.market || "US") === state.activeMarket)) {
@@ -1044,10 +1066,12 @@
   function drawChart() {
     const ctx = $("priceChart").getContext("2d");
     if (state.chart) { state.chart.destroy(); state.chart = null; }
+    state.lastTouchChartIdx = null;
 
-    const sel = selectedList();
+    const drawn = (state.chartedTickers && state.chartedTickers.length)
+      ? state.chartedTickers : selectedList();
     const single = state.bars && state.bars.length &&
-                   (sel.length === 1 || state.chartMode === "candle");
+                   (drawn.length === 1 || state.chartMode === "candle");
     if (single) return drawCandles(ctx);
     return drawLines(ctx);
   }
@@ -1087,7 +1111,13 @@
     });
     const yMin = lows.length ? Math.min(...lows) : undefined;
     const yMax = highs.length ? Math.max(...highs) : undefined;
-    const yPad = (yMin != null && yMax != null) ? (yMax - yMin) * 0.04 : 0;
+    const ySpan = (yMin != null && yMax != null)
+      ? Math.max(yMax - yMin, (yMax || 1) * 0.01) : 0;
+    const yTopPad = ySpan * 0.04;
+    // Reserve ~25% of the price span below yMin so candles occupy the upper
+    // 75~80% and stay cleanly separated from the bottom volume bars.
+    const yBotPad = ySpan * 0.25;
+    const maxVol = Math.max(...vols.map((v) => Number(v) || 0), 1);
 
     const datasets = [];
     if (state.showMA) {
@@ -1156,13 +1186,13 @@
           },
           y: {
             position: "right",
-            min: yMin != null ? yMin - yPad : undefined,
-            max: yMax != null ? yMax + yPad : undefined,
+            min: yMin != null ? yMin - yBotPad : undefined,
+            max: yMax != null ? yMax + yTopPad : undefined,
             ticks: { color: tickColor, font: { size: 10 } },
             grid: { color: gridColor },
           },
           y1: {
-            position: "left", max: Math.max(...vols, 1) * 4,
+            position: "left", max: maxVol * 5,
             ticks: { display: false }, grid: { display: false },
           },
         },
@@ -1214,13 +1244,15 @@
 
   function maDs(label, data, color) {
     return {
-      type: "line", label, data, borderColor: color, backgroundColor: color,
+      type: "line", label, data,
+      borderColor: hexToRgba(color, 0.4), backgroundColor: color,
       borderWidth: 1.4, pointRadius: 0, pointHoverRadius: 3, tension: 0.1,
       spanGaps: true, yAxisID: "y", order: 0,
     };
   }
   function drawLines(ctx) {
-    const order = selectedList();
+    const order = (state.chartedTickers && state.chartedTickers.length)
+      ? state.chartedTickers : selectedList();
     const metric = $("metric").value;
     const mixed = metric === "price" && mixedMarkets(order);
     // In price mode with mixed markets, US series go to the left Y axis and
@@ -1586,6 +1618,27 @@
           `</div>` +
         `</div>`;
 
+      const mctx = card.market_context || {};
+      const idxParts = (mctx.indices || []).map((idx) => {
+        const p = idx.pct;
+        if (p === null || p === undefined) return `${esc(idx.label)} –`;
+        const icls = p >= 0 ? "idx-up" : "idx-down";
+        const sign = p >= 0 ? "+" : "";
+        return `${esc(idx.label)} <span class="${icls}">${sign}${Number(p).toFixed(1)}%</span>`;
+      });
+      const ctxThemes = (mctx.themes || []).filter(Boolean);
+      const matchedTheme = mctx.matched_theme || null;
+      let themeHtml = "";
+      if (ctxThemes.length) {
+        const formatted = ctxThemes.map((t) =>
+          matchedTheme && t === matchedTheme ? `<strong>${esc(t)}</strong>` : esc(t)
+        ).join(", ");
+        themeHtml = `<span class="ctx-themes">[${formatted}]</span>`;
+      }
+      if (idxParts.length || themeHtml) {
+        html += `<div class="cat-market-ctx">${idxParts.join(" · ")}${themeHtml}</div>`;
+      }
+
       if (card.headlines && card.headlines.length) {
         html += `<div class="cat-section"><h4>주요 원인 헤드라인</h4><ul>`;
         card.headlines.forEach((h) => {
@@ -1641,17 +1694,7 @@
       }
 
       if (!card.headlines?.length && !card.ratings?.length && !card.reddit?.length) {
-        if (card.market_themes && card.market_themes.length) {
-          html += `<div class="cat-section"><h4>개별 뉴스 없음 · 당일 시장 주도 테마</h4><ul>`;
-          card.market_themes.forEach((mt) => {
-            const leads = (mt.leaders || []).length ? ` (${mt.leaders.map(esc).join(", ")})` : "";
-            html += `<li><strong>${esc(mt.theme)}</strong>${leads}` +
-              (mt.reason ? ` <span class="src">— ${esc(mt.reason)}</span>` : "") + `</li>`;
-          });
-          html += `</ul></div>`;
-        } else {
-          html += `<div class="cat-empty">이 변곡점에 대한 수집 결과가 없습니다.</div>`;
-        }
+        html += `<div class="cat-empty">이 변곡점에 대한 개별 뉴스·리포트가 없습니다.</div>`;
       }
 
       el.innerHTML = html;
@@ -1660,6 +1703,9 @@
   }
 
   async function loadCatalysts(force) {
+    state.showTranslation = false;
+    const tBtn = $("catTranslateBtn");
+    if (tBtn) { tBtn.textContent = "번역 보기"; tBtn.disabled = false; }
     const ticker = activeCatalystTicker();
     if (!ticker) {
       $("catTickerLabel").textContent = "–";
@@ -1894,10 +1940,12 @@
     while (!isTradingDay(d)) d = shiftIso(d, 1);
     return d;
   }
+  function todayKstIso() {
+    return isoOfUTC(new Date(Date.now() + 9 * 3600000));
+  }
   function themeDateBounds() {
     const min = state.lastRange.min || "2000-01-01";
-    const max = state.lastRange.latest || state.lastRange.max
-      || isoOfUTC(kstNow());
+    const max = todayKstIso();
     return { min, max };
   }
   function clampThemeDate(iso) {
@@ -2167,6 +2215,103 @@
   }
 
   // ── Events ─────────────────────────────────────────────────────────────────
+  function clearChartTooltip() {
+    const chart = state.chart;
+    state.lastTouchChartIdx = null;
+    if (!chart) return;
+    const active = chart.getActiveElements ? chart.getActiveElements() : [];
+    const tipActive = (chart.tooltip && chart.tooltip.getActiveElements)
+      ? chart.tooltip.getActiveElements() : [];
+    if (!active.length && !tipActive.length) return;
+    chart.setActiveElements([]);
+    if (chart.tooltip && chart.tooltip.setActiveElements) {
+      chart.tooltip.setActiveElements([], { x: 0, y: 0 });
+    }
+    chart.update("none");
+  }
+
+  (() => {
+    const canvas = $("priceChart");
+    let touchState = null;
+
+    const dismissIfOutside = (ev) => {
+      if (!canvas || (ev.target !== canvas && !canvas.contains(ev.target))) {
+        clearChartTooltip();
+      }
+    };
+    document.addEventListener("touchstart", dismissIfOutside, { passive: true });
+    document.addEventListener("pointerdown", dismissIfOutside, { passive: true });
+    document.addEventListener("click", dismissIfOutside);
+    window.addEventListener("scroll", clearChartTooltip, { passive: true });
+
+    if (canvas) {
+      canvas.addEventListener("touchstart", (ev) => {
+        if (!ev.touches || ev.touches.length !== 1) {
+          touchState = null;
+          return;
+        }
+        const t = ev.touches[0];
+        const chart = state.chart;
+        const active = chart && chart.getActiveElements ? chart.getActiveElements() : [];
+        const tipActive = (chart && chart.tooltip && chart.tooltip.getActiveElements)
+          ? chart.tooltip.getActiveElements() : [];
+        touchState = {
+          startX: t.clientX,
+          startY: t.clientY,
+          moved: false,
+          wasActive: active.length > 0 || tipActive.length > 0,
+          prevIdx: state.lastTouchChartIdx,
+        };
+      }, { passive: true });
+
+      canvas.addEventListener("touchmove", (ev) => {
+        if (!touchState || !ev.touches || ev.touches.length !== 1) return;
+        const t = ev.touches[0];
+        if (Math.abs(t.clientX - touchState.startX) > 8 ||
+            Math.abs(t.clientY - touchState.startY) > 8) {
+          touchState.moved = true;
+        }
+      }, { passive: true });
+
+      canvas.addEventListener("touchend", (ev) => {
+        const ts = touchState;
+        touchState = null;
+        const chart = state.chart;
+        if (!ts || !chart) return;
+        if (ts.moved) {
+          const cur = chart.getActiveElements ? chart.getActiveElements() : [];
+          state.lastTouchChartIdx = cur.length ? cur[0].index : null;
+          return;
+        }
+        const t = ev.changedTouches && ev.changedTouches[0];
+        if (!t) return;
+        const rect = canvas.getBoundingClientRect();
+        const x = t.clientX - rect.left;
+        const y = t.clientY - rect.top;
+        const area = chart.chartArea;
+        if (!area || x < area.left || x > area.right || y < area.top || y > area.bottom) {
+          setTimeout(clearChartTooltip, 0);
+          return;
+        }
+        let idx = null;
+        const xScale = chart.scales && chart.scales.x;
+        const n = (chart.data && chart.data.labels) ? chart.data.labels.length : 0;
+        if (xScale && n > 0) {
+          const v = xScale.getValueForPixel(x);
+          if (v != null && !Number.isNaN(v)) {
+            const rounded = Math.round(v);
+            if (rounded >= 0 && rounded < n) idx = rounded;
+          }
+        }
+        if (ts.wasActive && idx !== null && idx === ts.prevIdx) {
+          setTimeout(clearChartTooltip, 0);
+        } else {
+          state.lastTouchChartIdx = idx;
+        }
+      }, { passive: true });
+    }
+  })();
+
   $("applyBtn").addEventListener("click", refreshData);
   $("metric").addEventListener("change", drawChart);
   $("start").addEventListener("change", refreshData);
@@ -2269,7 +2414,15 @@
   });
 
   // "비교 차트 보기": apply the current selection to the chart + summary.
-  $("compareBtn").addEventListener("click", () => refreshData());
+  $("compareBtn").addEventListener("click", () => {
+    if (state.chartMode === "candle") {
+      state.chartMode = "auto";
+      state.focusTicker = null;
+      hideDetail(false);
+      syncChipUI();
+    }
+    refreshData();
+  });
 
   $("refreshBtn").addEventListener("click", async () => {
     const btn = $("refreshBtn");
@@ -2278,8 +2431,13 @@
     try {
       const res = await fetch(API.refresh, { method: "POST" });
       const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
       const r = data.result;
-      setStatus(`갱신 완료: ${r.rows}행 upsert · DB ${data.date_min} ~ ${data.date_max}`);
+      if (r && r.already_running) {
+        setStatus("이미 데이터 갱신이 진행 중입니다…");
+      } else {
+        setStatus(`갱신 완료: ${r.rows}행 upsert · DB ${data.date_min} ~ ${data.date_max}`);
+      }
       await loadTickers(false);
     } catch (err) {
       setStatus("갱신 실패: " + err.message, true);

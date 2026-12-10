@@ -68,7 +68,8 @@ USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
               "Chrome/121.0.0.0 Safari/537.36")
 
 HTTP_TIMEOUT = 20
-MAX_THEMES = 5
+MAX_THEMES = 7
+DISPLAY_THEMES = 5
 # Calendar days of channel history to crawl when (date, session) is not cached.
 LOOKBACK_DAYS = 9
 MAX_PAGES = 60           # ?before= pagination safety cap (~20 msgs / page)
@@ -390,7 +391,7 @@ def fetch_messages_for_date(target: str,
 # ── Free Gemini summarisation ────────────────────────────────────────────────
 GEMINI_SYSTEM_PROMPT = (
     "너는 한국 주식시장의 당일 주도 업종·테마를 정리하는 애널리스트다. "
-    "아래 텔레그램 메시지 원문에서 그날 주도 업종/테마 상위 4~5개를 뽑아 "
+    "아래 텔레그램 메시지 원문에서 그날 주도 업종/테마 상위 5~7개를 뽑아 "
     "JSON 배열로만 답하라. 각 항목은 다음 형식이다: "
     '{"theme": "테마명", "leaders": ["대장주1", "대장주2"], "reason": "상승 재료 한 줄 요약"}. '
     "reason 은 40자 이내의 한국어 한 줄로 요약하고, leaders 는 종목명만 넣는다. "
@@ -928,8 +929,8 @@ def build_response(date: str | None = None,
         "session_windows": SESSION_WINDOWS,
         "fallback_used": fallback_used,
         "has_records": has_records,
-        "open": _pack("open", open_ann),
-        "close": _pack("close", close_ann),
+        "open": _pack("open", open_ann[:DISPLAY_THEMES]),
+        "close": _pack("close", close_ann[:DISPLAY_THEMES]),
     }
 
 

@@ -95,6 +95,10 @@ KR_TICKERS: list[str] = [
 # Combined default universe (US first, then KR) used when a fresh DB is seeded.
 ALL_TICKERS: list[str] = TICKERS + KR_TICKERS
 
+# Market benchmark indices stored independently in `market_indices` so they
+# persist even if ETFs like SPY/QQQ are removed from `tickers`.
+MARKET_INDICES: list[str] = ["^KS11", "^KQ11", "^GSPC", "^IXIC"]
+
 # Friendly display names (falls back to the symbol when unknown).
 TICKER_NAMES: dict[str, str] = {
     "SPY": "SPDR S&P 500 ETF",
@@ -256,6 +260,13 @@ def init_db(db_path: Path | str = DB_PATH) -> None:
                 themes_json TEXT NOT NULL,
                 updated_at  TEXT NOT NULL,
                 PRIMARY KEY (date, session)
+            );
+
+            CREATE TABLE IF NOT EXISTS market_indices (
+                symbol TEXT NOT NULL,
+                date   TEXT NOT NULL,
+                close  REAL NOT NULL,
+                PRIMARY KEY (symbol, date)
             );
             """
         )
@@ -650,6 +661,12 @@ def update_db(tickers=None, start: str | None = None,
     if not pending:
         print(f"[info] already up to date (db last date {db_last_date}); "
               f"nothing to fetch.")
+        try:
+            summary["market_indices"] = update_market_indices(db_path=db_path)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] market_indices update failed: {exc}",
+                  file=sys.stderr)
+            summary["market_indices"] = {"error": str(exc)}
         return summary
 
     print(f"[info] fetching {len(pending)}/{len(tickers)} tickers "
@@ -674,7 +691,135 @@ def update_db(tickers=None, start: str | None = None,
     if summary["empty"]:
         print(f"[warn] no data for: {', '.join(summary['empty'])}",
               file=sys.stderr)
+    try:
+        summary["market_indices"] = update_market_indices(db_path=db_path)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] market_indices update failed: {exc}", file=sys.stderr)
+        summary["market_indices"] = {"error": str(exc)}
     return summary
+
+
+def upsert_market_indices(records, db_path: Path | str = DB_PATH) -> int:
+    """Upsert (symbol, date, close) rows into `market_indices`."""
+    rows = []
+    for rec in records:
+        symbol, date, close = rec[0], rec[1], rec[2]
+        if close is None or pd.isna(close):
+            continue
+        date_str = (date.strftime("%Y-%m-%d") if hasattr(date, "strftime")
+                    else str(date)[:10])
+        rows.append((str(symbol).strip().upper(), date_str, float(close)))
+    if not rows:
+        return 0
+    with connect(db_path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO market_indices (symbol, date, close)
+            VALUES (?, ?, ?)
+            ON CONFLICT(symbol, date) DO UPDATE SET
+                close = excluded.close
+            """,
+            rows,
+        )
+    return len(rows)
+
+
+def get_index_last_date(symbol: str, db_path: Path | str = DB_PATH) -> str | None:
+    """Return the most recent stored date (ISO) for one market index symbol."""
+    with connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT MAX(date) AS hi FROM market_indices WHERE symbol = ?",
+            (symbol,),
+        ).fetchone()
+    return row["hi"] if row is not None else None
+
+
+def update_market_indices(symbols=None, start: str | None = None,
+                          end: str | None = None, full: bool = False,
+                          db_path: Path | str = DB_PATH) -> dict:
+    """Incrementally collect benchmark index closes into `market_indices`."""
+    symbols = list(symbols or MARKET_INDICES)
+    init_db(db_path)
+    if end is None:
+        end = (pd.Timestamp.now().normalize()
+               + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+
+    fetch_start: dict[str, str] = {}
+    if start is not None:
+        for sym in symbols:
+            fetch_start[sym] = start
+    elif full:
+        for sym in symbols:
+            fetch_start[sym] = FULL_START
+    else:
+        for sym in symbols:
+            last = get_index_last_date(sym, db_path)
+            if not last:
+                fetch_start[sym] = FULL_START
+            else:
+                fetch_start[sym] = (pd.Timestamp(last)
+                                    + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+
+    pending = [s for s in symbols
+               if pd.Timestamp(fetch_start[s]) < pd.Timestamp(end)]
+    effective_start = min(fetch_start.values()) if fetch_start else None
+    summary = {"start": effective_start, "end": end, "rows": 0,
+               "symbols": len(symbols), "empty": []}
+    if not pending:
+        return summary
+
+    records = []
+    for i, sym in enumerate(pending):
+        if i > 0:
+            time.sleep(0.5)
+        frame = fetch_one_ticker_ohlcv(sym, fetch_start[sym], end)
+        if frame is None or frame.empty:
+            summary["empty"].append(sym)
+            continue
+        for date, row in frame.iterrows():
+            records.append((sym, date, row["close"]))
+
+    summary["rows"] = upsert_market_indices(records, db_path)
+    return summary
+
+
+def get_index_pct_changes(symbols, dates,
+                          db_path: Path | str = DB_PATH) -> dict[str, dict[str, float]]:
+    """Compute day-over-day % changes for `symbols` on each requested `dates`.
+
+    Returns `{date: {symbol: pct_change}}` from `market_indices`.
+    """
+    syms = [str(s).strip().upper() for s in (symbols or []) if str(s).strip()]
+    target_dates = {str(d)[:10] for d in (dates or []) if d}
+    if not syms or not target_dates:
+        return {}
+
+    max_date = max(target_dates)
+    placeholders = ",".join("?" for _ in syms)
+    try:
+        with connect(db_path) as conn:
+            rows = conn.execute(
+                f"SELECT symbol, date, close FROM market_indices "
+                f"WHERE symbol IN ({placeholders}) AND date <= ? "
+                f"ORDER BY symbol, date",
+                (*syms, max_date),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+
+    out: dict[str, dict[str, float]] = {}
+    prev_by_sym: dict[str, float] = {}
+    for row in rows:
+        sym = row["symbol"]
+        d = row["date"]
+        close = row["close"]
+        prev = prev_by_sym.get(sym)
+        if prev is not None and prev != 0 and close is not None and d in target_dates:
+            pct = round((float(close) - float(prev)) / float(prev) * 100.0, 2)
+            out.setdefault(d, {})[sym] = pct
+        if close is not None:
+            prev_by_sym[sym] = float(close)
+    return out
 
 
 def seed_kr_tickers(db_path: Path | str = DB_PATH,
